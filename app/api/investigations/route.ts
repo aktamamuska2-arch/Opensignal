@@ -1,0 +1,292 @@
+import crypto from 'node:crypto';
+import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
+import { getRepository } from '@/lib/db/sqlite';
+import type { InvestigationRecord, WorkflowEdge, WorkflowNode } from '@/lib/opensignal/types';
+
+const CreateInvestigationSchema = z.object({
+  title: z.string().min(2).max(160),
+  objective: z.string().min(3).max(2000),
+  scope: z.array(z.string()).default(['DNS', 'Berita', 'Arsip']),
+  template: z.enum(['domain_infra', 'news_narrative', 'software_cve', 'blank']).default('domain_infra'),
+  initialTarget: z.string().optional(),
+});
+
+function buildTemplateGraph(
+  template: string,
+  target = 'example.org'
+): { nodes: WorkflowNode[]; edges: WorkflowEdge[] } {
+  if (template === 'blank') return { nodes: [], edges: [] };
+
+  if (template === 'news_narrative') {
+    return {
+      nodes: [
+        {
+          id: 'n-recon',
+          type: 'osintNode',
+          position: { x: 40, y: 120 },
+          data: {
+            nodeType: 'intel_recon',
+            label: 'Agen 01: Recon Agent',
+            category: 'intelligence',
+            agentRole: 'recon',
+            status: 'IDLE',
+            config: { maxBranches: 4, prioritizeFreeNoAuth: true },
+          },
+        },
+        {
+          id: 'n-gdelt',
+          type: 'osintNode',
+          position: { x: 350, y: 120 },
+          data: {
+            nodeType: 'acq_gdelt',
+            label: 'Pencarian GDELT',
+            category: 'acquisition',
+            connectorId: 'gdelt_doc',
+            status: 'IDLE',
+            config: { query: target || 'cyber infrastructure', maxRecords: 8, timespan: '7d' },
+          },
+        },
+        {
+          id: 'n-norm',
+          type: 'osintNode',
+          position: { x: 660, y: 120 },
+          data: {
+            nodeType: 'proc_normalizer',
+            label: 'Normalisasi Konten',
+            category: 'processing',
+            status: 'IDLE',
+            config: { isolatePromptInjection: true },
+          },
+        },
+        {
+          id: 'n-analyst',
+          type: 'osintNode',
+          position: { x: 970, y: 120 },
+          data: {
+            nodeType: 'intel_analyst',
+            label: 'Agen 02: Analyst Agent',
+            category: 'intelligence',
+            agentRole: 'analyst',
+            status: 'IDLE',
+            config: { strictEvidenceCitations: true },
+          },
+        },
+        {
+          id: 'n-auditor',
+          type: 'osintNode',
+          position: { x: 1280, y: 120 },
+          data: {
+            nodeType: 'intel_auditor',
+            label: 'Agen 03: Auditor Agent',
+            category: 'intelligence',
+            agentRole: 'auditor',
+            status: 'IDLE',
+            config: { challengeClaims: true },
+          },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'n-recon', target: 'n-gdelt', label: 'Kueri Berita' },
+        { id: 'e2', source: 'n-gdelt', target: 'n-norm', label: 'Dokumen' },
+        { id: 'e3', source: 'n-norm', target: 'n-analyst', label: 'Bukti' },
+        { id: 'e4', source: 'n-analyst', target: 'n-auditor', label: 'Temuan' },
+      ],
+    };
+  }
+
+  if (template === 'software_cve') {
+    return {
+      nodes: [
+        {
+          id: 'n-pkg',
+          type: 'osintNode',
+          position: { x: 40, y: 60 },
+          data: {
+            nodeType: 'acq_package',
+            label: 'Registri Paket (PyPI/npm)',
+            category: 'acquisition',
+            connectorId: 'npm_registry',
+            status: 'IDLE',
+            config: { ecosystem: 'npm', packageName: target || 'lodash' },
+          },
+        },
+        {
+          id: 'n-osv',
+          type: 'osintNode',
+          position: { x: 40, y: 210 },
+          data: {
+            nodeType: 'acq_vuln',
+            label: 'Pencarian Kerentanan OSV',
+            category: 'acquisition',
+            connectorId: 'osv_api',
+            status: 'IDLE',
+            config: { ecosystem: 'npm', packageName: target || 'lodash' },
+          },
+        },
+        {
+          id: 'n-norm',
+          type: 'osintNode',
+          position: { x: 370, y: 130 },
+          data: {
+            nodeType: 'proc_normalizer',
+            label: 'Normalisasi Konten',
+            category: 'processing',
+            status: 'IDLE',
+            config: { isolatePromptInjection: true },
+          },
+        },
+        {
+          id: 'n-ner',
+          type: 'osintNode',
+          position: { x: 680, y: 130 },
+          data: {
+            nodeType: 'proc_entity_extract',
+            label: 'Ekstraksi Entitas (NER)',
+            category: 'processing',
+            status: 'IDLE',
+            config: { extractDomains: true, extractIps: true, extractCves: true },
+          },
+        },
+      ],
+      edges: [
+        { id: 'e1', source: 'n-pkg', target: 'n-norm', label: 'Metadata' },
+        { id: 'e2', source: 'n-osv', target: 'n-norm', label: 'CVE' },
+        { id: 'e3', source: 'n-norm', target: 'n-ner', label: 'Bukti' },
+      ],
+    };
+  }
+
+  // Default: domain_infra
+  return {
+    nodes: [
+      {
+        id: 'n-dns',
+        type: 'osintNode',
+        position: { x: 40, y: 50 },
+        data: {
+          nodeType: 'acq_dns',
+          label: 'Lookup DNS (DoH)',
+          category: 'acquisition',
+          connectorId: 'google_doh',
+          status: 'IDLE',
+          config: { target: target || 'example.org', recordTypes: 'A,MX,TXT,NS', provider: 'google' },
+        },
+      },
+      {
+        id: 'n-wb',
+        type: 'osintNode',
+        position: { x: 40, y: 210 },
+        data: {
+          nodeType: 'acq_archive',
+          label: 'Arsip Historis Wayback',
+          category: 'acquisition',
+          connectorId: 'wayback_available',
+          status: 'IDLE',
+          config: { url: target || 'example.org', limit: 10 },
+        },
+      },
+      {
+        id: 'n-norm',
+        type: 'osintNode',
+        position: { x: 360, y: 130 },
+        data: {
+          nodeType: 'proc_normalizer',
+          label: 'Normalisasi Konten',
+          category: 'processing',
+          status: 'IDLE',
+          config: { isolatePromptInjection: true },
+        },
+      },
+      {
+        id: 'n-ner',
+        type: 'osintNode',
+        position: { x: 670, y: 50 },
+        data: {
+          nodeType: 'proc_entity_extract',
+          label: 'Ekstraksi Entitas (NER)',
+          category: 'processing',
+          status: 'IDLE',
+          config: { extractDomains: true, extractIps: true, extractCves: true },
+        },
+      },
+      {
+        id: 'n-analyst',
+        type: 'osintNode',
+        position: { x: 670, y: 210 },
+        data: {
+          nodeType: 'intel_analyst',
+          label: 'Agen 02: Analyst Agent',
+          category: 'intelligence',
+          agentRole: 'analyst',
+          status: 'IDLE',
+          config: { strictEvidenceCitations: true },
+        },
+      },
+      {
+        id: 'n-auditor',
+        type: 'osintNode',
+        position: { x: 980, y: 210 },
+        data: {
+          nodeType: 'intel_auditor',
+          label: 'Agen 03: Auditor Agent',
+          category: 'intelligence',
+          agentRole: 'auditor',
+          status: 'IDLE',
+          config: { challengeClaims: true },
+        },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'n-dns', target: 'n-norm', label: 'Rekaman DNS' },
+      { id: 'e2', source: 'n-wb', target: 'n-norm', label: 'Arsip Web' },
+      { id: 'e3', source: 'n-norm', target: 'n-ner', label: 'Bukti' },
+      { id: 'e4', source: 'n-norm', target: 'n-analyst', label: 'Bukti' },
+      { id: 'e5', source: 'n-analyst', target: 'n-auditor', label: 'Temuan' },
+    ],
+  };
+}
+
+export async function GET() {
+  const repo = getRepository();
+  const list = repo.listInvestigations();
+  return NextResponse.json({ investigations: list });
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const parsed = CreateInvestigationSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: 'Input investigasi tidak valid.', details: parsed.error.flatten() },
+        { status: 400 }
+      );
+    }
+
+    const now = new Date().toISOString();
+    const tpl = buildTemplateGraph(parsed.data.template, parsed.data.initialTarget);
+
+    const inv: InvestigationRecord = {
+      id: `inv-${crypto.randomUUID().slice(0, 12)}`,
+      title: parsed.data.title.trim(),
+      objective: parsed.data.objective.trim(),
+      scope: parsed.data.scope,
+      status: 'IDLE',
+      is_demo: false,
+      created_at: now,
+      updated_at: now,
+      workflow_nodes: tpl.nodes,
+      workflow_edges: tpl.edges,
+    };
+
+    const repo = getRepository();
+    repo.createInvestigation(inv);
+    return NextResponse.json({ investigation: inv }, { status: 201 });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : 'Gagal membuat investigasi.' },
+      { status: 500 }
+    );
+  }
+}

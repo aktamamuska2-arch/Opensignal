@@ -1,0 +1,78 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@theme inline {
+  --font-sans: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --os-bg: #090d12;
+  --os-surface: #0f151e;
+  --os-elevated: #151d29;
+  --os-border: #1e293b;
+  --os-accent: #06b6d4;
+  --os-teal: #14b8a6;
+  --os-amber: #d97706;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #243244 #0b1017;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* React Flow Dark Graphite Theme Overrides */
+.react-flow__background {
+  background-color: #090d12;
+}
+
+.react-flow__controls {
+  background: #111822;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+  box-shadow: none;
+}
+
+.react-flow__controls-button {
+  background: #111822;
+  border-bottom: 1px solid #1e293b;
+  fill: #94a3b8;
+  color: #94a3b8;
+}
+
+.react-flow__controls-button:hover {
+  background: #1a2433;
+  fill: #e2e8f0;
+}
+
+.react-flow__minimap {
+  background: #0e141c;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+}
+
+.react-flow__edge-path {
+  stroke-width: 1.75;
+}
+
+.react-flow__handle {
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  border: 2px solid #090d12;
+}
+
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

@@ -1,0 +1,795 @@
+import dns from 'node:dns/promises';
+import { CONNECTOR_MAP } from './registry';
+import {
+  isPrivateOrLocalIp,
+  sanitizeExternalText,
+  sha256Hash,
+  validatePublicUrlForFetch,
+} from '@/lib/opensignal/security';
+import type {
+  CollectionMetadata,
+  ConnectorDefinition,
+  DocumentRecord,
+  ExecutionState,
+} from '@/lib/opensignal/types';
+
+export interface ConnectorExecutionInput {
+  connectorId: string;
+  investigationId: string;
+  params: Record<string, unknown>;
+}
+
+export interface ConnectorExecutionResult {
+  connectorId: string;
+  requestSignature: string;
+  status: ExecutionState;
+  cached: boolean;
+  executionTimeMs: number;
+  documents: DocumentRecord[];
+  rawSummary: string;
+  error?: string;
+}
+
+interface CacheEntry {
+  expiresAt: number;
+  documents: DocumentRecord[];
+  rawSummary: string;
+}
+
+interface CircuitState {
+  failures: number;
+  openedUntil: number;
+}
+
+const responseCache = new Map<string, CacheEntry>();
+const circuitBreakers = new Map<string, CircuitState>();
+const connectorLastCall = new Map<string, number>();
+
+const MAX_RESPONSE_BYTES = 1_500_000;
+
+function stripHtmlTags(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+async function resolveAndAssertPublicHost(urlStr: string): Promise<void> {
+  const check = validatePublicUrlForFetch(urlStr);
+  if (!check.valid) {
+    throw new Error(check.reason || 'URL tidak valid.');
+  }
+  const parsed = new URL(urlStr);
+  try {
+    const records = await dns.lookup(parsed.hostname, { all: true });
+    for (const r of records) {
+      if (isPrivateOrLocalIp(r.address)) {
+        throw new Error(
+          `Resolusi DNS untuk '${parsed.hostname}' mengarah ke IP privat/lokal (${r.address}) dan diblokir.`
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('diblokir')) {
+      throw err;
+    }
+    // If DNS lookup throws ENOTFOUND, let fetch surface clean network error
+  }
+}
+
+async function fetchWithPolicy(
+  connector: ConnectorDefinition,
+  url: string,
+  init: RequestInit = {},
+  retries = 2
+): Promise<{ status: number; text: string; contentType: string }> {
+  await resolveAndAssertPublicHost(url);
+
+  // Per-connector gentle rate spacing
+  const minIntervalMs = Math.max(200, Math.floor(60000 / Math.max(1, connector.rateLimit.requestsPerMinute)));
+  const lastAt = connectorLastCall.get(connector.id) ?? 0;
+  const elapsed = Date.now() - lastAt;
+  if (elapsed < minIntervalMs && elapsed >= 0) {
+    await new Promise((r) => setTimeout(r, Math.min(800, minIntervalMs - elapsed)));
+  }
+  connectorLastCall.set(connector.id, Date.now());
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), connector.timeoutMs);
+
+  try {
+    const res = await fetch(url, {
+      ...init,
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'OpenSignal-OSINT-Research/1.0 (+public-interest-research)',
+        ...(init.headers || {}),
+      },
+    });
+
+    if (res.url) {
+      await resolveAndAssertPublicHost(res.url);
+    }
+
+    if ((res.status === 429 || res.status >= 500) && retries > 0) {
+      const retryAfter = Number(res.headers.get('retry-after') || '1');
+      const jitter = Math.floor(Math.random() * 250);
+      const waitMs = Math.min(3000, Math.max(400, retryAfter * 1000) + jitter);
+      await new Promise((r) => setTimeout(r, waitMs));
+      return fetchWithPolicy(connector, url, init, retries - 1);
+    }
+
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > MAX_RESPONSE_BYTES) {
+      throw new Error(`Ukuran respons melebihi batas aman (${MAX_RESPONSE_BYTES} byte).`);
+    }
+
+    const text = new TextDecoder('utf-8').decode(buf);
+    return {
+      status: res.status,
+      text,
+      contentType: res.headers.get('content-type') || 'text/plain',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function makeDoc(params: {
+  investigationId: string;
+  connector: ConnectorDefinition;
+  title: string;
+  url: string;
+  publishedAt: string | null;
+  excerpt: string;
+  httpStatus: number | null;
+  language?: string;
+}): DocumentRecord {
+  const now = new Date().toISOString();
+  const { sanitized, injectionFlagged } = sanitizeExternalText(params.excerpt, 3500);
+  const contentHash = sha256Hash(`${params.connector.id}|${params.url}|${sanitized}`);
+  const id = `doc-${sha256Hash(`${params.investigationId}|${contentHash}`).slice(0, 14)}`;
+
+  const metadata: CollectionMetadata = {
+    source_id: params.connector.id,
+    source_name: params.connector.name,
+    source_url: params.url,
+    collected_at: now,
+    published_at: params.publishedAt,
+    retrieval_method: `HTTP_${params.connector.method}`,
+    content_hash: contentHash,
+    license_or_usage_policy: params.connector.usageLimitations,
+    http_status: params.httpStatus,
+  };
+
+  return {
+    id,
+    investigation_id: params.investigationId,
+    source_id: params.connector.id,
+    source_name: params.connector.name,
+    title: params.title.slice(0, 240),
+    canonical_url: params.url,
+    published_at: params.publishedAt,
+    collected_at: now,
+    content_hash: contentHash,
+    language: params.language || 'en',
+    content_reference: `${params.connector.id}:${contentHash.slice(0, 10)}`,
+    raw_excerpt: sanitized,
+    collection_metadata: metadata,
+    injection_flagged: injectionFlagged,
+    is_demo: false,
+  };
+}
+
+export async function testConnectorHealth(connectorId: string): Promise<{
+  connectorId: string;
+  ok: boolean;
+  status: ExecutionState;
+  latencyMs: number;
+  message: string;
+}> {
+  const connector = CONNECTOR_MAP.get(connectorId);
+  if (!connector) {
+    return {
+      connectorId,
+      ok: false,
+      status: 'FAILED',
+      latencyMs: 0,
+      message: 'Konektor tidak terdaftar.',
+    };
+  }
+  if (!connector.enabled) {
+    return {
+      connectorId,
+      ok: false,
+      status: 'IDLE',
+      latencyMs: 0,
+      message: `Konektor memerlukan otorisasi: ${connector.authRequirement}`,
+    };
+  }
+
+  const started = Date.now();
+  try {
+    let probeUrl = connector.endpoint;
+    if (connector.id === 'google_doh') probeUrl = 'https://dns.google/resolve?name=example.org&type=A';
+    else if (connector.id === 'cloudflare_doh') probeUrl = 'https://cloudflare-dns.com/dns-query?name=example.org&type=A';
+    else if (connector.id === 'public_rdap') probeUrl = 'https://rdap.org/domain/example.org';
+    else if (connector.id === 'ipctl_bgp') probeUrl = 'https://api.ipctl.io/v1/ip/93.184.215.14';
+    else if (connector.id === 'domainee_dns') probeUrl = 'https://api.domainee.dev/v1/tools/dns-provider-lookup?domain=example.org';
+    else if (connector.id === 'ctlogs_dev') probeUrl = 'https://api.ctlogs.dev/v1/certs?domain=example.org';
+    else if (connector.id === 'wayback_available') probeUrl = 'https://archive.org/wayback/available?url=example.org';
+    else if (connector.id === 'wayback_cdx') probeUrl = 'https://web.archive.org/cdx/search/cdx?url=example.org&output=json&limit=1';
+    else if (connector.id === 'pypi_json') probeUrl = 'https://pypi.org/pypi/requests/json';
+    else if (connector.id === 'npm_registry') probeUrl = 'https://registry.npmjs.org/next/latest';
+    else if (connector.id === 'gdelt_doc') probeUrl = 'https://api.gdeltproject.org/api/v2/doc/doc?query=domain&mode=ArtList&maxrecords=1&format=json';
+    else if (connector.id === 'stackexchange_api') probeUrl = 'https://api.stackexchange.com/2.3/info?site=stackoverflow';
+
+    const init: RequestInit = {};
+    if (connector.id === 'cloudflare_doh') {
+      init.headers = { Accept: 'application/dns-json' };
+    } else if (connector.id === 'osv_api') {
+      init.method = 'POST';
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify({ package: { name: 'lodash', ecosystem: 'npm' } });
+    } else if (connector.id === 'osm_overpass') {
+      init.method = 'POST';
+      init.headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+      init.body = 'data=' + encodeURIComponent('[out:json][timeout:5];node(around:100,-6.2,106.8);out 1;');
+    } else if (connector.id === 'intodns_ai') {
+      init.method = 'POST';
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify({ domain: 'example.org' });
+    }
+
+    const res = await fetchWithPolicy(connector, probeUrl, init, 0);
+    const latencyMs = Date.now() - started;
+    const ok = res.status >= 200 && res.status < 400;
+    return {
+      connectorId,
+      ok,
+      status: res.status === 429 ? 'RATE_LIMITED' : ok ? 'COMPLETED' : 'FAILED',
+      latencyMs,
+      message: ok
+        ? `Terhubung (HTTP ${res.status}, ${latencyMs} ms).`
+        : `Endpoint merespons HTTP ${res.status}.`,
+    };
+  } catch (err) {
+    return {
+      connectorId,
+      ok: false,
+      status: 'FAILED',
+      latencyMs: Date.now() - started,
+      message: err instanceof Error ? err.message : 'Koneksi ke endpoint gagal.',
+    };
+  }
+}
+
+export async function executeConnector(
+  input: ConnectorExecutionInput
+): Promise<ConnectorExecutionResult> {
+  const started = Date.now();
+  const connector = CONNECTOR_MAP.get(input.connectorId);
+
+  if (!connector) {
+    return {
+      connectorId: input.connectorId,
+      requestSignature: `${input.connectorId}:invalid`,
+      status: 'FAILED',
+      cached: false,
+      executionTimeMs: 0,
+      documents: [],
+      rawSummary: 'Konektor tidak ditemukan.',
+      error: 'Konektor tidak terdaftar.',
+    };
+  }
+
+  if (!connector.enabled) {
+    return {
+      connectorId: input.connectorId,
+      requestSignature: `${input.connectorId}:disabled`,
+      status: 'FAILED',
+      cached: false,
+      executionTimeMs: 0,
+      documents: [],
+      rawSummary: `Konektor dinonaktifkan (${connector.authRequirement}).`,
+      error: `Konektor '${connector.name}' memerlukan kredensial/izin resmi.`,
+    };
+  }
+
+  const sigPayload = JSON.stringify(input.params);
+  const requestSignature = `${connector.id}:${sha256Hash(sigPayload).slice(0, 12)}`;
+
+  // Check circuit breaker
+  const cb = circuitBreakers.get(connector.id);
+  if (cb && cb.openedUntil > Date.now()) {
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'FAILED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: [],
+      rawSummary: 'Circuit breaker aktif sementara akibat kegagalan berulang pada sumber.',
+      error: 'Sumber sementara dibatasi oleh circuit breaker (tunggu beberapa detik).',
+    };
+  }
+
+  // Check cache
+  const cached = responseCache.get(requestSignature);
+  if (cached && cached.expiresAt > Date.now()) {
+    const clonedDocs = cached.documents.map((d) => ({
+      ...d,
+      investigation_id: input.investigationId,
+    }));
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'CACHED',
+      cached: true,
+      executionTimeMs: Date.now() - started,
+      documents: clonedDocs,
+      rawSummary: `${cached.rawSummary} (dari cache)`,
+    };
+  }
+
+  try {
+    const docs: DocumentRecord[] = [];
+    let summary = '';
+
+    if (connector.id === 'google_doh' || connector.id === 'cloudflare_doh') {
+      const target = String(input.params.target || input.params.domain || 'example.org').trim();
+      const types = String(input.params.recordTypes || 'A,MX,TXT,NS')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+        .slice(0, 5);
+
+      const answers: string[] = [];
+      let lastStatus = 200;
+      for (const rType of types) {
+        const url =
+          connector.id === 'google_doh'
+            ? `https://dns.google/resolve?name=${encodeURIComponent(target)}&type=${encodeURIComponent(rType)}`
+            : `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(target)}&type=${encodeURIComponent(rType)}`;
+        const res = await fetchWithPolicy(
+          connector,
+          url,
+          connector.id === 'cloudflare_doh' ? { headers: { Accept: 'application/dns-json' } } : {}
+        );
+        lastStatus = res.status;
+        if (res.status === 429) throw new Error('HTTP 429 Rate Limit dari penyedia DoH.');
+        const data = JSON.parse(res.text) as { Answer?: Array<{ name: string; type: number; TTL: number; data: string }> };
+        if (Array.isArray(data.Answer)) {
+          for (const ans of data.Answer) {
+            answers.push(`[${rType}] ${ans.name} -> ${ans.data} (TTL ${ans.TTL})`);
+          }
+        }
+      }
+
+      const excerpt =
+        answers.length > 0
+          ? `Hasil resolusi DNS untuk ${target}: ${answers.join(' | ')}`
+          : `Tidak ditemukan rekaman DNS (${types.join(', ')}) untuk ${target}.`;
+
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Rekaman DNS ${target} (${types.join(', ')})`,
+          url: `${connector.endpoint}?name=${encodeURIComponent(target)}`,
+          publishedAt: null,
+          excerpt,
+          httpStatus: lastStatus,
+        })
+      );
+      summary = `${answers.length} rekaman DNS diperoleh untuk ${target}.`;
+    } else if (connector.id === 'public_rdap') {
+      const target = String(input.params.target || 'example.org').trim();
+      const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(target) || target.includes(':');
+      const url = isIp
+        ? `https://rdap.arin.net/registry/ip/${encodeURIComponent(target)}`
+        : `https://rdap.org/domain/${encodeURIComponent(target)}`;
+
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status === 429) throw new Error('HTTP 429 Rate Limit dari server RDAP.');
+      if (res.status >= 400) throw new Error(`Server RDAP mengembalikan HTTP ${res.status}.`);
+      const json = JSON.parse(res.text) as Record<string, unknown>;
+      const statusList = Array.isArray(json.status) ? json.status.join(', ') : '-';
+      const handle = String(json.handle || json.ldhName || target);
+      const events = Array.isArray(json.events)
+        ? (json.events as Array<{ eventAction?: string; eventDate?: string }>)
+            .slice(0, 5)
+            .map((e) => `${e.eventAction}: ${e.eventDate}`)
+            .join('; ')
+        : '';
+
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Data RDAP ${target}`,
+          url,
+          publishedAt: null,
+          excerpt: `RDAP Handle: ${handle}. Status: ${statusList}. Peristiwa registrasi: ${events || 'tidak tersedia'}.`,
+          httpStatus: res.status,
+        })
+      );
+      summary = `Rekaman RDAP berhasil diambil untuk ${target}.`;
+    } else if (connector.id === 'ipctl_bgp') {
+      const target = String(input.params.target || '93.184.215.14').trim();
+      const isAsn = /^AS\d+$/i.test(target);
+      const url = isAsn
+        ? `https://api.ipctl.io/v1/asn/${encodeURIComponent(target.toUpperCase())}`
+        : `https://api.ipctl.io/v1/ip/${encodeURIComponent(target)}`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status === 429) throw new Error('HTTP 429 Kuota ipctl.io tercapai.');
+      if (res.status >= 400) throw new Error(`ipctl.io merespons HTTP ${res.status}.`);
+      const parsed = JSON.parse(res.text) as Record<string, unknown>;
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Intelijen Jaringan ipctl.io: ${target}`,
+          url,
+          publishedAt: null,
+          excerpt: JSON.stringify(parsed).slice(0, 2200),
+          httpStatus: res.status,
+        })
+      );
+      summary = `Informasi IP/ASN/BGP diambil dari ipctl.io untuk ${target}.`;
+    } else if (connector.id === 'domainee_dns') {
+      const domain = String(input.params.target || input.params.domain || 'example.org').trim();
+      const url = `https://api.domainee.dev/v1/tools/dns-provider-lookup?domain=${encodeURIComponent(domain)}`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status >= 400) throw new Error(`Domainee API merespons HTTP ${res.status}.`);
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Penyedia DNS untuk ${domain}`,
+          url,
+          publishedAt: null,
+          excerpt: res.text.slice(0, 2000),
+          httpStatus: res.status,
+        })
+      );
+      summary = `Lookup penyedia DNS Domainee selesai untuk ${domain}.`;
+    } else if (connector.id === 'intodns_ai') {
+      const domain = String(input.params.target || input.params.domain || 'example.org').trim();
+      const res = await fetchWithPolicy(connector, connector.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain }),
+      });
+      if (res.status >= 400) throw new Error(`IntoDNS.ai merespons HTTP ${res.status}.`);
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Audit DNS & Email IntoDNS.ai: ${domain}`,
+          url: connector.endpoint,
+          publishedAt: null,
+          excerpt: res.text.slice(0, 2200),
+          httpStatus: res.status,
+        })
+      );
+      summary = `Audit IntoDNS.ai selesai untuk ${domain}.`;
+    } else if (connector.id === 'ctlogs_dev') {
+      const domain = String(input.params.domain || input.params.target || 'example.org').trim();
+      const limit = Math.min(20, Number(input.params.limit || 10));
+      const url = `https://api.ctlogs.dev/v1/certs?domain=${encodeURIComponent(domain)}`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status >= 400) throw new Error(`ctlogs.dev merespons HTTP ${res.status}.`);
+      const parsed = JSON.parse(res.text) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed.slice(0, limit)
+        : Array.isArray((parsed as { certs?: unknown[] }).certs)
+          ? (parsed as { certs: unknown[] }).certs.slice(0, limit)
+          : [parsed];
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Sertifikat CT Logs: ${domain}`,
+          url,
+          publishedAt: null,
+          excerpt: `Ditemukan ${list.length} entri sertifikat CT untuk ${domain}: ${JSON.stringify(list).slice(0, 2200)}`,
+          httpStatus: res.status,
+        })
+      );
+      summary = `${list.length} entri CT logs diambil untuk ${domain}.`;
+    } else if (connector.id === 'gdelt_doc') {
+      const query = String(input.params.query || 'cyber infrastructure').trim();
+      const maxRecords = Math.min(15, Number(input.params.maxRecords || 8));
+      const timespan = String(input.params.timespan || '7d');
+      const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(
+        query
+      )}&mode=ArtList&maxrecords=${maxRecords}&timespan=${encodeURIComponent(timespan)}&format=json`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status >= 400) throw new Error(`GDELT API merespons HTTP ${res.status}.`);
+      const data = JSON.parse(res.text) as {
+        articles?: Array<{
+          url?: string;
+          title?: string;
+          seendate?: string;
+          domain?: string;
+          language?: string;
+        }>;
+      };
+      const articles = Array.isArray(data.articles) ? data.articles.slice(0, maxRecords) : [];
+      for (const art of articles) {
+        if (!art.url) continue;
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: art.title || art.url,
+            url: art.url,
+            publishedAt: art.seendate || null,
+            excerpt: `Artikel berita GDELT dari domain ${art.domain || 'tidak diketahui'}: "${art.title || '-'}" (terlihat: ${art.seendate || '-'}). Sumber: GDELT 2.0 DOC API.`,
+            httpStatus: res.status,
+            language: (art.language || 'en').slice(0, 5).toLowerCase(),
+          })
+        );
+      }
+      summary = `${docs.length} artikel berita publik diambil dari GDELT untuk "${query}".`;
+    } else if (connector.id === 'rss_feed') {
+      const feedUrl = String(
+        input.params.feedUrl || 'https://www.cisa.gov/cybersecurity-advisories/all.xml'
+      ).trim();
+      const limit = Math.min(15, Number(input.params.limit || 8));
+      const res = await fetchWithPolicy(connector, feedUrl);
+      if (res.status >= 400) throw new Error(`RSS host merespons HTTP ${res.status}.`);
+      const itemRegex = /<(?:item|entry)[\s\S]*?<\/(?:item|entry)>/gi;
+      const items = (res.text.match(itemRegex) || []).slice(0, limit);
+      for (const item of items) {
+        const titleMatch = item.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+        const linkMatch =
+          item.match(/<link[^>]*href=["']([^"']+)["']/i) ||
+          item.match(/<link[^>]*>([\s\S]*?)<\/link>/i);
+        const descMatch =
+          item.match(/<description[^>]*>([\s\S]*?)<\/description>/i) ||
+          item.match(/<summary[^>]*>([\s\S]*?)<\/summary>/i);
+        const dateMatch =
+          item.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i) ||
+          item.match(/<updated[^>]*>([\s\S]*?)<\/updated>/i);
+
+        const title = decodeXmlEntities(stripHtmlTags(titleMatch?.[1] || 'Item RSS'));
+        const link = decodeXmlEntities((linkMatch?.[1] || feedUrl).trim());
+        const desc = decodeXmlEntities(stripHtmlTags(descMatch?.[1] || title));
+        const pub = dateMatch?.[1]?.trim() || null;
+
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title,
+            url: link.startsWith('http') ? link : feedUrl,
+            publishedAt: pub,
+            excerpt: desc,
+            httpStatus: res.status,
+          })
+        );
+      }
+      summary = `${docs.length} item RSS/Atom diekstrak dari umpan.`;
+    } else if (connector.id === 'osm_overpass') {
+      const lat = Number(input.params.lat ?? -6.2);
+      const lon = Number(input.params.lon ?? 106.8166);
+      const radius = Math.min(5000, Math.max(100, Number(input.params.radiusMeters ?? 1500)));
+      const amenity = String(input.params.amenity || 'telecom').replace(/[^a-zA-Z0-9_-]/g, '');
+      const ql = `[out:json][timeout:10];(node["amenity"="${amenity}"](around:${radius},${lat},${lon});node["telecom"](around:${radius},${lat},${lon}););out 15;`;
+      const res = await fetchWithPolicy(connector, connector.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'data=' + encodeURIComponent(ql),
+      });
+      if (res.status >= 400) throw new Error(`Overpass API merespons HTTP ${res.status}.`);
+      const parsed = JSON.parse(res.text) as { elements?: Array<Record<string, unknown>> };
+      const elements = Array.isArray(parsed.elements) ? parsed.elements.slice(0, 15) : [];
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Data Geospasial OSM (${lat}, ${lon}, r=${radius}m)`,
+          url: `${connector.endpoint}?q=${encodeURIComponent(amenity)}`,
+          publishedAt: null,
+          excerpt: `Ditemukan ${elements.length} node spasial di sekitar (${lat}, ${lon}): ${JSON.stringify(elements).slice(0, 2200)}`,
+          httpStatus: res.status,
+        })
+      );
+      summary = `${elements.length} fitur geospasial diambil dari OpenStreetMap Overpass.`;
+    } else if (connector.id === 'wayback_available' || connector.id === 'wayback_cdx') {
+      const target = String(input.params.url || input.params.target || 'example.org').trim();
+      const limit = Math.min(15, Number(input.params.limit || 8));
+      const url =
+        connector.id === 'wayback_available'
+          ? `https://archive.org/wayback/available?url=${encodeURIComponent(target)}`
+          : `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
+              target
+            )}&output=json&limit=${limit}`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status >= 400) throw new Error(`Wayback API merespons HTTP ${res.status}.`);
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Arsip Wayback Machine: ${target}`,
+          url,
+          publishedAt: null,
+          excerpt: res.text.slice(0, 2500),
+          httpStatus: res.status,
+        })
+      );
+      summary = `Snapshot historis Wayback Machine diambil untuk ${target}.`;
+    } else if (connector.id === 'pypi_json' || connector.id === 'npm_registry') {
+      const pkg = String(input.params.packageName || 'next').trim();
+      const ecosystem = String(
+        input.params.ecosystem || (connector.id === 'pypi_json' ? 'pypi' : 'npm')
+      ).toLowerCase();
+      const effectiveUrl =
+        ecosystem === 'pypi'
+          ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`
+          : `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
+      const res = await fetchWithPolicy(connector, effectiveUrl);
+      if (res.status >= 400) throw new Error(`Registri paket merespons HTTP ${res.status}.`);
+      const data = JSON.parse(res.text) as Record<string, unknown>;
+      const latestVersion =
+        ecosystem === 'pypi'
+          ? (data.info as { version?: string } | undefined)?.version
+          : (data['dist-tags'] as { latest?: string } | undefined)?.latest;
+      const desc =
+        ecosystem === 'pypi'
+          ? (data.info as { summary?: string } | undefined)?.summary
+          : String(data.description || '');
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: `Paket ${ecosystem}: ${pkg} (${latestVersion || 'versi?'})`,
+          url: effectiveUrl,
+          publishedAt: null,
+          excerpt: `Paket ${pkg} (${ecosystem}), versi terbaru: ${latestVersion || '-'}. Deskripsi: ${desc || '-'}.`,
+          httpStatus: res.status,
+        })
+      );
+      summary = `Metadata paket ${pkg} (${ecosystem}) diperoleh.`;
+    } else if (connector.id === 'osv_api') {
+      const pkg = String(input.params.packageName || 'lodash').trim();
+      const ecosystem = String(input.params.ecosystem || 'npm');
+      const res = await fetchWithPolicy(connector, connector.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ package: { name: pkg, ecosystem } }),
+      });
+      if (res.status >= 400) throw new Error(`OSV API merespons HTTP ${res.status}.`);
+      const data = JSON.parse(res.text) as {
+        vulns?: Array<{ id: string; summary?: string; published?: string }>;
+      };
+      const vulns = Array.isArray(data.vulns) ? data.vulns.slice(0, 10) : [];
+      for (const v of vulns) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: `Kerentanan ${v.id} pada ${pkg} (${ecosystem})`,
+            url: `https://osv.dev/vulnerability/${encodeURIComponent(v.id)}`,
+            publishedAt: v.published || null,
+            excerpt: `${v.id}: ${v.summary || 'Advisori kerentanan OSV.'}`,
+            httpStatus: res.status,
+          })
+        );
+      }
+      if (vulns.length === 0) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: `Hasil OSV ${pkg} (${ecosystem}): 0 CVE tercatat`,
+            url: `https://osv.dev/list?q=${encodeURIComponent(pkg)}`,
+            publishedAt: null,
+            excerpt: `Tidak ditemukan catatan kerentanan aktif di OSV untuk ${pkg} (${ecosystem}).`,
+            httpStatus: res.status,
+          })
+        );
+      }
+      summary = `${vulns.length} catatan kerentanan OSV ditemukan untuk ${pkg}.`;
+    } else if (connector.id === 'stackexchange_api') {
+      const q = String(input.params.query || 'dnssec').trim();
+      const url = `https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(
+        q
+      )}&site=stackoverflow&pagesize=5`;
+      const res = await fetchWithPolicy(connector, url);
+      if (res.status >= 400) throw new Error(`StackExchange API merespons HTTP ${res.status}.`);
+      const data = JSON.parse(res.text) as {
+        items?: Array<{ title?: string; link?: string; creation_date?: number; score?: number }>;
+      };
+      for (const item of data.items || []) {
+        if (!item.link) continue;
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: item.title || 'Diskusi StackOverflow',
+            url: item.link,
+            publishedAt: item.creation_date
+              ? new Date(item.creation_date * 1000).toISOString()
+              : null,
+            excerpt: `Diskusi teknis StackOverflow (skor ${item.score ?? 0}): ${item.title || ''}`,
+            httpStatus: res.status,
+          })
+        );
+      }
+      summary = `${docs.length} diskusi teknis StackOverflow diambil.`;
+    } else if (connector.id === 'public_url_fetch') {
+      const targetUrl = String(input.params.url || 'https://example.org').trim();
+      const res = await fetchWithPolicy(connector, targetUrl);
+      if (res.status >= 400) throw new Error(`Host publik merespons HTTP ${res.status}.`);
+      const titleMatch = res.text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const title = titleMatch ? stripHtmlTags(titleMatch[1]) : targetUrl;
+      const cleanText = stripHtmlTags(res.text).slice(0, 2800);
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title,
+          url: targetUrl,
+          publishedAt: null,
+          excerpt: cleanText,
+          httpStatus: res.status,
+        })
+      );
+      summary = `Ekstraksi dokumen publik selesai dari ${targetUrl}.`;
+    }
+
+    // Reset circuit breaker on success
+    circuitBreakers.delete(connector.id);
+    responseCache.set(requestSignature, {
+      expiresAt: Date.now() + connector.cacheTtlSeconds * 1000,
+      documents: docs,
+      rawSummary: summary,
+    });
+
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'COMPLETED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: docs,
+      rawSummary: summary,
+    };
+  } catch (err) {
+    const cur = circuitBreakers.get(connector.id) ?? { failures: 0, openedUntil: 0 };
+    const nextFailures = cur.failures + 1;
+    circuitBreakers.set(connector.id, {
+      failures: nextFailures,
+      openedUntil: nextFailures >= 3 ? Date.now() + 30_000 : 0,
+    });
+
+    const msg = err instanceof Error ? err.message : 'Kegagalan eksekusi konektor.';
+    const isRateLimited = msg.includes('429');
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: isRateLimited ? 'RATE_LIMITED' : 'FAILED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: [],
+      rawSummary: `Konektor ${connector.name} gagal: ${msg}`,
+      error: msg,
+    };
+  }
+}

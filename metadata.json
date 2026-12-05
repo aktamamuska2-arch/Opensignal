@@ -1,0 +1,6 @@
+{
+  "name": "OpenSignal",
+  "description": "Platform riset OSINT visual dengan orkestrasi tiga agen AI Groq heterogen, konektor data terbuka, grafik pengetahuan, dan audit bukti terverifikasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
