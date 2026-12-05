@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
+import { recordAudit, requireAuth } from '@/lib/auth/session';
 import { getRepository } from '@/lib/db/sqlite';
+import { validateWorkflowBlueprint } from '@/lib/opensignal/workflow-validation';
 import type { InvestigationRecord, WorkflowEdge, WorkflowNode } from '@/lib/opensignal/types';
 
 const CreateInvestigationSchema = z.object({
@@ -9,6 +11,7 @@ const CreateInvestigationSchema = z.object({
   objective: z.string().min(3).max(2000),
   scope: z.array(z.string()).default(['DNS', 'Berita', 'Arsip']),
   template: z.enum(['domain_infra', 'news_narrative', 'software_cve', 'blank']).default('domain_infra'),
+  templateId: z.string().optional(),
   initialTarget: z.string().optional(),
 });
 
@@ -247,13 +250,19 @@ function buildTemplateGraph(
   };
 }
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
   const repo = getRepository();
-  const list = repo.listInvestigations();
+  const list = repo.listInvestigations(auth.session.role === 'admin' ? undefined : auth.session.actorId);
   return NextResponse.json({ investigations: list });
 }
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = CreateInvestigationSchema.safeParse(body);
@@ -264,24 +273,67 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const repo = getRepository();
     const now = new Date().toISOString();
-    const tpl = buildTemplateGraph(parsed.data.template, parsed.data.initialTarget);
+    let tpl = buildTemplateGraph(parsed.data.template, parsed.data.initialTarget);
+    if (parsed.data.templateId) {
+      const savedTpl = repo.getWorkflowTemplate(parsed.data.templateId);
+      if (savedTpl) {
+        tpl = { nodes: savedTpl.nodes, edges: savedTpl.edges };
+      }
+    }
+
+    if (tpl.nodes.length > 0) {
+      const check = validateWorkflowBlueprint(tpl);
+      if (!check.valid) {
+        return NextResponse.json(
+          { error: 'Template alur kerja tidak valid.', details: check.errors },
+          { status: 400 }
+        );
+      }
+    }
+
+    const invId = `inv-${crypto.randomUUID().slice(0, 12)}`;
+    const versionId = `ver-${crypto.randomUUID().slice(0, 12)}`;
 
     const inv: InvestigationRecord = {
-      id: `inv-${crypto.randomUUID().slice(0, 12)}`,
+      id: invId,
       title: parsed.data.title.trim(),
       objective: parsed.data.objective.trim(),
       scope: parsed.data.scope,
       status: 'IDLE',
       is_demo: false,
+      owner_id: auth.session.actorId,
+      active_version_id: versionId,
       created_at: now,
       updated_at: now,
       workflow_nodes: tpl.nodes,
       workflow_edges: tpl.edges,
     };
 
-    const repo = getRepository();
     repo.createInvestigation(inv);
+    repo.createWorkflowVersion({
+      id: versionId,
+      investigation_id: invId,
+      version_number: 1,
+      label: 'v1 (Awal)',
+      nodes: tpl.nodes,
+      edges: tpl.edges,
+      created_by: auth.session.actorId,
+      is_published: true,
+      created_at: now,
+    });
+
+    recordAudit({
+      req,
+      actorId: auth.session.actorId,
+      action: 'CREATE_INVESTIGATION',
+      resourceType: 'investigation',
+      resourceId: invId,
+      status: 'ALLOW',
+      details: { title: inv.title },
+    });
+
     return NextResponse.json({ investigation: inv }, { status: 201 });
   } catch (err) {
     return NextResponse.json(

@@ -1,4 +1,4 @@
-import { computeDeterministicAnalytics } from './analytics';
+import { computeDeterministicAnalytics, type DeterministicAnalyticsSummary } from './analytics';
 import type {
   AgentRunRecord,
   ClaimRecord,
@@ -32,6 +32,10 @@ export interface StructuredIntelligenceReport {
     evidenceIds: string[];
   }>;
   statisticalObservations: string[];
+  mediaToneAnalysis: DeterministicAnalyticsSummary['mediaTone'];
+  expressedOpinionsSummary: DeterministicAnalyticsSummary['expressedOpinions'];
+  publicSentimentDisclaimer: DeterministicAnalyticsSummary['publicSentimentAssessment'];
+  entityDisambiguationSummary: DeterministicAnalyticsSummary['entityDisambiguation'];
   entityNetworkSummary: Array<{
     source: string;
     relationship: string;
@@ -130,12 +134,14 @@ export function buildStructuredReport(params: {
   const executiveSummary =
     documents.length === 0
       ? `Investigasi "${investigation.title}" belum memiliki dokumen sumber yang diakuisisi. Jalankan konektor akuisisi atau orkestrasi agen untuk mengumpulkan bukti primer.`
-      : `Investigasi "${investigation.title}" mengumpulkan ${analytics.counts.collectedDocuments} dokumen (${analytics.counts.uniqueDocuments} unik) dari ${analytics.counts.uniqueSources} sumber berbeda, menghasilkan ${analytics.counts.totalEntities} entitas, ${analytics.counts.totalRelationships} relasi graf, dan ${verifiedFactsCount} temuan berstatus FACT (${disputedCount} temuan memiliki catatan konflik/ketidakcukupan bukti dari Auditor).`;
+      : `Investigasi "${investigation.title}" mengumpulkan ${analytics.counts.collectedDocuments} dokumen (${analytics.counts.uniqueDocuments} unik) dari ${analytics.counts.uniqueSources} sumber berbeda, menghasilkan ${analytics.entityDisambiguation.canonicalEntitiesCount} entitas kanonis (dari ${analytics.counts.totalEntities} penyebutan), ${analytics.counts.totalRelationships} relasi graf, dan ${verifiedFactsCount} temuan berstatus FACT (${disputedCount} temuan memiliki catatan konflik/ketidakcukupan bukti dari Auditor).`;
 
   const statisticalObservations = [
     `Dokumen terkumpul: ${analytics.counts.collectedDocuments} dokumen (${analytics.counts.uniqueDocuments} unik, ${analytics.counts.duplicateDocuments} duplikat terdeteksi).`,
     `Cakupan sumber: ${analytics.counts.uniqueSources} sumber independen menghasilkan ${analytics.counts.totalObservations} unit observasi bukti.`,
-    `Pernyataan bermuatan opini terdeteksi pada ${analytics.counts.analyzedOpinionStatements} dokumen; sentimen sampel: ${analytics.sentimentBreakdown.positive} positif, ${analytics.sentimentBreakdown.negative} negatif, ${analytics.sentimentBreakdown.neutral} netral, ${analytics.sentimentBreakdown.mixed} campuran.`,
+    `Nada media dokumen sampel: dominan ${analytics.mediaTone.dominantTone} (${analytics.mediaTone.positive} positif, ${analytics.mediaTone.negative} negatif, ${analytics.mediaTone.neutral} netral, ${analytics.mediaTone.mixed} campuran).`,
+    `Pernyataan bermuatan opini yang terekspresikan: ${analytics.expressedOpinions.opinionStatementCount} pernyataan di ${analytics.expressedOpinions.documentsWithOpinions} dokumen (${analytics.expressedOpinions.sourceReportedClaimsCount} klaim dilaporkan sumber).`,
+    `Disambiguasi entitas kanonis: ${analytics.entityDisambiguation.canonicalEntitiesCount} entitas kanonis (${analytics.entityDisambiguation.mergedAliasesCount} alias digabungkan).`,
   ];
 
   const entityNetworkSummary = relationships.map((r) => ({
@@ -204,7 +210,8 @@ export function buildStructuredReport(params: {
   }
 
   const uncertaintiesAndLimitations: string[] = [
-    analytics.sentimentBreakdown.coverageNote,
+    analytics.publicSentimentAssessment.methodologicalStatement,
+    analytics.publicSentimentAssessment.biasRiskNote,
     'Observasi hanya mencerminkan sumber publik yang dapat diakses melalui API terbuka tanpa autentikasi atau yang diotorisasi secara eksplisit.',
   ];
   if (investigation.is_demo) {
@@ -228,6 +235,10 @@ export function buildStructuredReport(params: {
     executiveSummary,
     keyFindings: safeFindings,
     statisticalObservations,
+    mediaToneAnalysis: analytics.mediaTone,
+    expressedOpinionsSummary: analytics.expressedOpinions,
+    publicSentimentDisclaimer: analytics.publicSentimentAssessment,
+    entityDisambiguationSummary: analytics.entityDisambiguation,
     entityNetworkSummary,
     timeline,
     supportingEvidence: evidence,
@@ -270,12 +281,16 @@ export function reportToMarkdown(report: StructuredIntelligenceReport, title: st
     }
   }
   lines.push('');
-  lines.push('## 5. Observasi Statistik Deterministik');
+  lines.push('## 5. Observasi Statistik Deterministik & Sentimen Media vs Opini');
   for (const obs of report.statisticalObservations) {
     lines.push(`- ${obs}`);
   }
+  lines.push(`- Batas Generalisasi Populasi: ${report.publicSentimentDisclaimer.methodologicalStatement}`);
   lines.push('');
-  lines.push('## 6. Jaringan Entitas');
+  lines.push('## 6. Jaringan Entitas & Disambiguasi Kanonis');
+  lines.push(
+    `- Entitas Kanonis: ${report.entityDisambiguationSummary.canonicalEntitiesCount} grup (${report.entityDisambiguationSummary.mergedAliasesCount} alias digabungkan)`
+  );
   for (const rel of report.entityNetworkSummary) {
     lines.push(
       `- ${rel.source} —[${rel.relationship} | ${rel.status}]→ ${rel.target} (Bukti: ${
@@ -303,10 +318,15 @@ export function reportToMarkdown(report: StructuredIntelligenceReport, title: st
     }
   }
   lines.push('');
-  lines.push('## 10. Penilaian Keandalan Sumber');
+  lines.push('## 10. Penilaian Keandalan Sumber & Disambiguasi Entitas');
   for (const s of report.sourceReliabilityAssessment) {
     lines.push(
       `- **${s.sourceName}**: ${s.documentCount} dokumen (${s.sharePercent}%, ${s.duplicateCount} duplikat) — ${s.assessment}`
+    );
+  }
+  for (const g of report.entityDisambiguationSummary.canonicalGroups.slice(0, 8)) {
+    lines.push(
+      `- Kanonis [${g.entityType}] **${g.canonicalValue}** (${g.evidenceCount} bukti; varian: ${g.variants.join(', ')})`
     );
   }
   lines.push('');

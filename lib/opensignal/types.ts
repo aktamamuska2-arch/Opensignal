@@ -6,7 +6,9 @@ export type ExecutionState =
   | 'FAILED'
   | 'PARTIALLY_COMPLETED'
   | 'RATE_LIMITED'
-  | 'CACHED';
+  | 'CACHED'
+  | 'AWAITING_APPROVAL'
+  | 'SKIPPED';
 
 export type AgentRole = 'recon' | 'analyst' | 'auditor';
 
@@ -133,10 +135,175 @@ export interface InvestigationRecord {
   scope: string[];
   status: ExecutionState | 'PAUSED' | 'CANCELLED';
   is_demo: boolean;
+  owner_id?: string;
+  active_version_id?: string | null;
   created_at: string;
   updated_at: string;
   workflow_nodes: WorkflowNode[];
   workflow_edges: WorkflowEdge[];
+}
+
+export type AutonomyMode = 'SUPERVISED' | 'SEMI_AUTONOMOUS' | 'AUTONOMOUS';
+
+export interface RunGuardrails {
+  maxRounds: number;
+  maxConnectorCalls: number;
+  maxTokensBudget: number;
+  maxParallelTasks: number;
+}
+
+export interface WorkflowVersionRecord {
+  id: string;
+  investigation_id: string;
+  version_number: number;
+  label: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  created_by: string;
+  is_published: boolean;
+  created_at: string;
+}
+
+export interface InvestigationRunRecord {
+  id: string;
+  investigation_id: string;
+  workflow_version_id: string;
+  thread_id: string;
+  parent_run_id: string | null;
+  forked_from_event_seq: number | null;
+  autonomy_mode: AutonomyMode;
+  status: ExecutionState | 'PAUSED' | 'CANCELLED';
+  guardrails: RunGuardrails;
+  current_round: number;
+  connector_calls_used: number;
+  tokens_used: number;
+  error_message: string | null;
+  started_at: string;
+  ended_at: string | null;
+}
+
+export interface RuntimeTaskRecord {
+  id: string;
+  run_id: string;
+  investigation_id: string;
+  blueprint_node_id: string | null;
+  parent_task_id: string | null;
+  node_type: string;
+  label: string;
+  category: NodeCategory;
+  connector_id: string | null;
+  agent_role: AgentRole | null;
+  params: Record<string, unknown>;
+  stage_index: number;
+  attempt: number;
+  idempotency_key: string;
+  status: ExecutionState;
+  output_preview: string | null;
+  error_message: string | null;
+  execution_ms: number | null;
+  evidence_count: number;
+  provenance_source: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export type ExecutionEventType =
+  | 'RUN_STARTED'
+  | 'RUN_PAUSED'
+  | 'RUN_RESUMED'
+  | 'RUN_CANCELLED'
+  | 'RUN_COMPLETED'
+  | 'RUN_FAILED'
+  | 'ROUND_STARTED'
+  | 'TASK_SCHEDULED'
+  | 'TASK_STARTED'
+  | 'TASK_COMPLETED'
+  | 'TASK_FAILED'
+  | 'TASK_SKIPPED'
+  | 'TASK_RETRIED'
+  | 'AGENT_STARTED'
+  | 'AGENT_COMPLETED'
+  | 'AGENT_FAILED'
+  | 'CONNECTOR_STARTED'
+  | 'CONNECTOR_COMPLETED'
+  | 'CONNECTOR_FAILED'
+  | 'PROPOSAL_CREATED'
+  | 'PROPOSAL_RESOLVED'
+  | 'VERSION_PUBLISHED'
+  | 'RUN_FORKED'
+  | 'CHECKPOINT_SAVED'
+  | 'LOG_ENTRY';
+
+export interface ExecutionEventRecord {
+  id: string;
+  run_id: string;
+  investigation_id: string;
+  seq: number;
+  event_type: ExecutionEventType;
+  task_id: string | null;
+  blueprint_node_id: string | null;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export type BranchProposalAction = 'ADD_CONNECTOR_TASK' | 'FOLLOWUP_QUERY';
+export type BranchProposalStatus =
+  | 'PENDING'
+  | 'APPROVED_RUN_ONLY'
+  | 'PROMOTED_TO_WORKFLOW'
+  | 'REJECTED';
+
+export interface BranchProposalRecord {
+  id: string;
+  run_id: string;
+  investigation_id: string;
+  proposed_by: AgentRole | 'policy';
+  action_type: BranchProposalAction;
+  connector_id: string;
+  label: string;
+  rationale: string;
+  params: Record<string, unknown>;
+  status: BranchProposalStatus;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export type ApprovalDecision = 'APPROVE_RUN_ONLY' | 'PROMOTE_TO_WORKFLOW' | 'REJECT';
+
+export interface ApprovalRecord {
+  id: string;
+  proposal_id: string;
+  run_id: string;
+  investigation_id: string;
+  decision: ApprovalDecision;
+  decided_by: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface WorkflowTemplateRecord {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  created_by: string;
+  is_builtin: boolean;
+  created_at: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  actor_id: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  status: 'ALLOW' | 'DENY' | 'ERROR';
+  ip_address: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface EntityRecord {

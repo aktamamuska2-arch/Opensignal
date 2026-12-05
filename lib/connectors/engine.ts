@@ -13,10 +13,21 @@ import type {
   ExecutionState,
 } from '@/lib/opensignal/types';
 
+export interface DnsLookupRecord {
+  address: string;
+  family?: number;
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<DnsLookupRecord[]>;
+
 export interface ConnectorExecutionInput {
   connectorId: string;
   investigationId: string;
   params: Record<string, unknown>;
+  abortSignal?: AbortSignal;
+  budgetTracker?: { used: number; max: number };
+  dnsLookupFn?: DnsLookupFn;
+  fetchFn?: typeof fetch;
 }
 
 export interface ConnectorExecutionResult {
@@ -41,11 +52,25 @@ interface CircuitState {
   openedUntil: number;
 }
 
+interface PolicyFetchOptions {
+  abortSignal?: AbortSignal;
+  dnsLookupFn?: DnsLookupFn;
+  fetchFn?: typeof fetch;
+}
+
 const responseCache = new Map<string, CacheEntry>();
 const circuitBreakers = new Map<string, CircuitState>();
-const connectorLastCall = new Map<string, number>();
+const connectorCallTimestamps = new Map<string, number[]>();
 
 const MAX_RESPONSE_BYTES = 1_500_000;
+const MAX_REDIRECT_HOPS = 5;
+const RATE_WINDOW_MS = 60_000;
+
+export function __resetConnectorStateForTests(): void {
+  responseCache.clear();
+  circuitBreakers.clear();
+  connectorCallTimestamps.clear();
+}
 
 function stripHtmlTags(html: string): string {
   return html
@@ -66,86 +91,223 @@ function decodeXmlEntities(str: string): string {
     .replace(/&#39;/g, "'");
 }
 
-async function resolveAndAssertPublicHost(urlStr: string): Promise<void> {
+function assertNotAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new Error('Eksekusi konektor dibatalkan (AbortSignal).');
+  }
+}
+
+async function defaultDnsLookup(hostname: string): Promise<DnsLookupRecord[]> {
+  return dns.lookup(hostname, { all: true });
+}
+
+export async function resolveAndAssertPublicHost(
+  urlStr: string,
+  dnsLookupFn: DnsLookupFn = defaultDnsLookup
+): Promise<void> {
   const check = validatePublicUrlForFetch(urlStr);
   if (!check.valid) {
     throw new Error(check.reason || 'URL tidak valid.');
   }
   const parsed = new URL(urlStr);
-  try {
-    const records = await dns.lookup(parsed.hostname, { all: true });
-    for (const r of records) {
-      if (isPrivateOrLocalIp(r.address)) {
-        throw new Error(
-          `Resolusi DNS untuk '${parsed.hostname}' mengarah ke IP privat/lokal (${r.address}) dan diblokir.`
-        );
-      }
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message.includes('diblokir')) {
-      throw err;
-    }
-    // If DNS lookup throws ENOTFOUND, let fetch surface clean network error
+
+  // If hostname is already a valid IPv4 literal, validatePublicUrlForFetch already vetted it.
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(parsed.hostname)) {
+    return;
   }
+  // If hostname is bracketed IPv6 literal, unwrap and check
+  if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
+    const bare = parsed.hostname.slice(1, -1);
+    if (isPrivateOrLocalIp(bare)) {
+      throw new Error(`Alamat IPv6 privat/lokal diblokir (${bare}).`);
+    }
+    return;
+  }
+
+  let records: DnsLookupRecord[];
+  try {
+    records = await dnsLookupFn(parsed.hostname);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Resolusi DNS untuk '${parsed.hostname}' gagal (fail-closed) dan diblokir: ${detail}`
+    );
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(
+      `Resolusi DNS untuk '${parsed.hostname}' tidak menghasilkan alamat IP dan diblokir (fail-closed).`
+    );
+  }
+
+  for (const r of records) {
+    if (!r?.address || isPrivateOrLocalIp(r.address)) {
+      throw new Error(
+        `Resolusi DNS untuk '${parsed.hostname}' mengarah ke IP privat/lokal (${r?.address || 'kosong'}) dan diblokir.`
+      );
+    }
+  }
+}
+
+function enforceConnectorRateLimit(connector: ConnectorDefinition): void {
+  const now = Date.now();
+  const limit = Math.max(1, connector.rateLimit.requestsPerMinute);
+  const windowStart = now - RATE_WINDOW_MS;
+  const recent = (connectorCallTimestamps.get(connector.id) ?? []).filter((ts) => ts > windowStart);
+
+  if (recent.length >= limit) {
+    connectorCallTimestamps.set(connector.id, recent);
+    throw new Error(
+      `HTTP 429 RATE_LIMITED: Batas laju konektor ${connector.id} (${limit} permintaan/menit) tercapai.`
+    );
+  }
+
+  recent.push(now);
+  connectorCallTimestamps.set(connector.id, recent);
+}
+
+async function readResponseTextWithLimit(
+  res: Response,
+  maxBytes: number,
+  abortSignal?: AbortSignal
+): Promise<string> {
+  const contentLengthHeader = res.headers?.get?.('content-length');
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
+      throw new Error(`Ukuran respons melebihi batas aman (${maxBytes} byte).`);
+    }
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        assertNotAborted(abortSignal);
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel('Respons melebihi batas ukuran aman.').catch(() => {});
+            throw new Error(`Ukuran respons melebihi batas aman (${maxBytes} byte).`);
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder('utf-8').decode(combined);
+  }
+
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    throw new Error(`Ukuran respons melebihi batas aman (${maxBytes} byte).`);
+  }
+  return new TextDecoder('utf-8').decode(buf);
 }
 
 async function fetchWithPolicy(
   connector: ConnectorDefinition,
   url: string,
   init: RequestInit = {},
-  retries = 2
+  retries = 2,
+  policyOpts: PolicyFetchOptions = {}
 ): Promise<{ status: number; text: string; contentType: string }> {
-  await resolveAndAssertPublicHost(url);
+  const fetchImpl = policyOpts.fetchFn ?? fetch;
+  const dnsLookupFn = policyOpts.dnsLookupFn ?? defaultDnsLookup;
+  const externalSignal = policyOpts.abortSignal;
 
-  // Per-connector gentle rate spacing
-  const minIntervalMs = Math.max(200, Math.floor(60000 / Math.max(1, connector.rateLimit.requestsPerMinute)));
-  const lastAt = connectorLastCall.get(connector.id) ?? 0;
-  const elapsed = Date.now() - lastAt;
-  if (elapsed < minIntervalMs && elapsed >= 0) {
-    await new Promise((r) => setTimeout(r, Math.min(800, minIntervalMs - elapsed)));
+  assertNotAborted(externalSignal);
+  enforceConnectorRateLimit(connector);
+
+  let currentUrl = url;
+  let currentInit: RequestInit = { ...init };
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    assertNotAborted(externalSignal);
+    await resolveAndAssertPublicHost(currentUrl, dnsLookupFn);
+
+    const timeoutController = new AbortController();
+    const onExternalAbort = () => timeoutController.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw new Error('Eksekusi konektor dibatalkan (AbortSignal).');
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = setTimeout(() => timeoutController.abort(new Error('Timeout konektor.')), connector.timeoutMs);
+
+    try {
+      const res = await fetchImpl(currentUrl, {
+        ...currentInit,
+        redirect: 'manual',
+        signal: timeoutController.signal,
+        headers: {
+          'User-Agent': 'OpenSignal-OSINT-Research/1.0 (+public-interest-research)',
+          ...(currentInit.headers || {}),
+        },
+      });
+
+      // Check manual redirect statuses
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location');
+        await res.body?.cancel?.().catch(() => {});
+        if (!location) {
+          throw new Error(`Pengalihan HTTP ${res.status} tanpa header Location.`);
+        }
+        if (hop >= MAX_REDIRECT_HOPS) {
+          throw new Error(`Terlalu banyak pengalihan (maksimal ${MAX_REDIRECT_HOPS} hop).`);
+        }
+        const resolvedNext = new URL(location, currentUrl).toString();
+        await resolveAndAssertPublicHost(resolvedNext, dnsLookupFn);
+        currentUrl = resolvedNext;
+        if (res.status === 301 || res.status === 302 || res.status === 303) {
+          currentInit = {
+            ...currentInit,
+            method: 'GET',
+            body: undefined,
+          };
+        }
+        continue;
+      }
+
+      if ((res.status === 429 || res.status >= 500) && retries > 0) {
+        await res.body?.cancel?.().catch(() => {});
+        const retryAfter = Number(res.headers?.get?.('retry-after') || '1');
+        const jitter = Math.floor(Math.random() * 200);
+        const waitMs = Math.min(2500, Math.max(200, retryAfter * 1000) + jitter);
+        await new Promise((r) => setTimeout(r, waitMs));
+        return fetchWithPolicy(connector, url, init, retries - 1, policyOpts);
+      }
+
+      const text = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES, externalSignal);
+      return {
+        status: res.status,
+        text,
+        contentType: res.headers?.get?.('content-type') || 'text/plain',
+      };
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
-  connectorLastCall.set(connector.id, Date.now());
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), connector.timeoutMs);
-
-  try {
-    const res = await fetch(url, {
-      ...init,
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'OpenSignal-OSINT-Research/1.0 (+public-interest-research)',
-        ...(init.headers || {}),
-      },
-    });
-
-    if (res.url) {
-      await resolveAndAssertPublicHost(res.url);
-    }
-
-    if ((res.status === 429 || res.status >= 500) && retries > 0) {
-      const retryAfter = Number(res.headers.get('retry-after') || '1');
-      const jitter = Math.floor(Math.random() * 250);
-      const waitMs = Math.min(3000, Math.max(400, retryAfter * 1000) + jitter);
-      await new Promise((r) => setTimeout(r, waitMs));
-      return fetchWithPolicy(connector, url, init, retries - 1);
-    }
-
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength > MAX_RESPONSE_BYTES) {
-      throw new Error(`Ukuran respons melebihi batas aman (${MAX_RESPONSE_BYTES} byte).`);
-    }
-
-    const text = new TextDecoder('utf-8').decode(buf);
-    return {
-      status: res.status,
-      text,
-      contentType: res.headers.get('content-type') || 'text/plain',
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+  throw new Error(`Terlalu banyak pengalihan (maksimal ${MAX_REDIRECT_HOPS} hop).`);
 }
 
 function makeDoc(params: {
@@ -194,7 +356,10 @@ function makeDoc(params: {
   };
 }
 
-export async function testConnectorHealth(connectorId: string): Promise<{
+export async function testConnectorHealth(
+  connectorId: string,
+  policyOpts: PolicyFetchOptions = {}
+): Promise<{
   connectorId: string;
   ok: boolean;
   status: ExecutionState;
@@ -254,7 +419,7 @@ export async function testConnectorHealth(connectorId: string): Promise<{
       init.body = JSON.stringify({ domain: 'example.org' });
     }
 
-    const res = await fetchWithPolicy(connector, probeUrl, init, 0);
+    const res = await fetchWithPolicy(connector, probeUrl, init, 0, policyOpts);
     const latencyMs = Date.now() - started;
     const ok = res.status >= 200 && res.status < 400;
     return {
@@ -312,6 +477,19 @@ export async function executeConnector(
   const sigPayload = JSON.stringify(input.params);
   const requestSignature = `${connector.id}:${sha256Hash(sigPayload).slice(0, 12)}`;
 
+  if (input.abortSignal?.aborted) {
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'CANCELLED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: [],
+      rawSummary: 'Eksekusi dibatalkan sebelum dimulai.',
+      error: 'Eksekusi konektor dibatalkan (AbortSignal).',
+    };
+  }
+
   // Check circuit breaker
   const cb = circuitBreakers.get(connector.id);
   if (cb && cb.openedUntil > Date.now()) {
@@ -345,6 +523,29 @@ export async function executeConnector(
     };
   }
 
+  // Enforce guardrail call budget prior to external network call
+  if (input.budgetTracker) {
+    if (input.budgetTracker.used >= input.budgetTracker.max) {
+      return {
+        connectorId: connector.id,
+        requestSignature,
+        status: 'FAILED',
+        cached: false,
+        executionTimeMs: Date.now() - started,
+        documents: [],
+        rawSummary: `Batas guardrail pemanggilan konektor (${input.budgetTracker.max}) tercapai.`,
+        error: `BUDGET_EXCEEDED: Kuota maksimal ${input.budgetTracker.max} pemanggilan konektor telah tercapai.`,
+      };
+    }
+    input.budgetTracker.used += 1;
+  }
+
+  const policyOpts: PolicyFetchOptions = {
+    abortSignal: input.abortSignal,
+    dnsLookupFn: input.dnsLookupFn,
+    fetchFn: input.fetchFn,
+  };
+
   try {
     const docs: DocumentRecord[] = [];
     let summary = '';
@@ -367,7 +568,9 @@ export async function executeConnector(
         const res = await fetchWithPolicy(
           connector,
           url,
-          connector.id === 'cloudflare_doh' ? { headers: { Accept: 'application/dns-json' } } : {}
+          connector.id === 'cloudflare_doh' ? { headers: { Accept: 'application/dns-json' } } : {},
+          2,
+          policyOpts
         );
         lastStatus = res.status;
         if (res.status === 429) throw new Error('HTTP 429 Rate Limit dari penyedia DoH.');
@@ -403,7 +606,7 @@ export async function executeConnector(
         ? `https://rdap.arin.net/registry/ip/${encodeURIComponent(target)}`
         : `https://rdap.org/domain/${encodeURIComponent(target)}`;
 
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status === 429) throw new Error('HTTP 429 Rate Limit dari server RDAP.');
       if (res.status >= 400) throw new Error(`Server RDAP mengembalikan HTTP ${res.status}.`);
       const json = JSON.parse(res.text) as Record<string, unknown>;
@@ -434,7 +637,7 @@ export async function executeConnector(
       const url = isAsn
         ? `https://api.ipctl.io/v1/asn/${encodeURIComponent(target.toUpperCase())}`
         : `https://api.ipctl.io/v1/ip/${encodeURIComponent(target)}`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status === 429) throw new Error('HTTP 429 Kuota ipctl.io tercapai.');
       if (res.status >= 400) throw new Error(`ipctl.io merespons HTTP ${res.status}.`);
       const parsed = JSON.parse(res.text) as Record<string, unknown>;
@@ -453,7 +656,7 @@ export async function executeConnector(
     } else if (connector.id === 'domainee_dns') {
       const domain = String(input.params.target || input.params.domain || 'example.org').trim();
       const url = `https://api.domainee.dev/v1/tools/dns-provider-lookup?domain=${encodeURIComponent(domain)}`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Domainee API merespons HTTP ${res.status}.`);
       docs.push(
         makeDoc({
@@ -469,11 +672,17 @@ export async function executeConnector(
       summary = `Lookup penyedia DNS Domainee selesai untuk ${domain}.`;
     } else if (connector.id === 'intodns_ai') {
       const domain = String(input.params.target || input.params.domain || 'example.org').trim();
-      const res = await fetchWithPolicy(connector, connector.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ domain }),
-      });
+      const res = await fetchWithPolicy(
+        connector,
+        connector.endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain }),
+        },
+        2,
+        policyOpts
+      );
       if (res.status >= 400) throw new Error(`IntoDNS.ai merespons HTTP ${res.status}.`);
       docs.push(
         makeDoc({
@@ -491,7 +700,7 @@ export async function executeConnector(
       const domain = String(input.params.domain || input.params.target || 'example.org').trim();
       const limit = Math.min(20, Number(input.params.limit || 10));
       const url = `https://api.ctlogs.dev/v1/certs?domain=${encodeURIComponent(domain)}`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`ctlogs.dev merespons HTTP ${res.status}.`);
       const parsed = JSON.parse(res.text) as unknown;
       const list = Array.isArray(parsed)
@@ -518,7 +727,7 @@ export async function executeConnector(
       const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodeURIComponent(
         query
       )}&mode=ArtList&maxrecords=${maxRecords}&timespan=${encodeURIComponent(timespan)}&format=json`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`GDELT API merespons HTTP ${res.status}.`);
       const data = JSON.parse(res.text) as {
         articles?: Array<{
@@ -551,7 +760,7 @@ export async function executeConnector(
         input.params.feedUrl || 'https://www.cisa.gov/cybersecurity-advisories/all.xml'
       ).trim();
       const limit = Math.min(15, Number(input.params.limit || 8));
-      const res = await fetchWithPolicy(connector, feedUrl);
+      const res = await fetchWithPolicy(connector, feedUrl, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`RSS host merespons HTTP ${res.status}.`);
       const itemRegex = /<(?:item|entry)[\s\S]*?<\/(?:item|entry)>/gi;
       const items = (res.text.match(itemRegex) || []).slice(0, limit);
@@ -591,11 +800,17 @@ export async function executeConnector(
       const radius = Math.min(5000, Math.max(100, Number(input.params.radiusMeters ?? 1500)));
       const amenity = String(input.params.amenity || 'telecom').replace(/[^a-zA-Z0-9_-]/g, '');
       const ql = `[out:json][timeout:10];(node["amenity"="${amenity}"](around:${radius},${lat},${lon});node["telecom"](around:${radius},${lat},${lon}););out 15;`;
-      const res = await fetchWithPolicy(connector, connector.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'data=' + encodeURIComponent(ql),
-      });
+      const res = await fetchWithPolicy(
+        connector,
+        connector.endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: 'data=' + encodeURIComponent(ql),
+        },
+        2,
+        policyOpts
+      );
       if (res.status >= 400) throw new Error(`Overpass API merespons HTTP ${res.status}.`);
       const parsed = JSON.parse(res.text) as { elements?: Array<Record<string, unknown>> };
       const elements = Array.isArray(parsed.elements) ? parsed.elements.slice(0, 15) : [];
@@ -620,7 +835,7 @@ export async function executeConnector(
           : `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
               target
             )}&output=json&limit=${limit}`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Wayback API merespons HTTP ${res.status}.`);
       docs.push(
         makeDoc({
@@ -643,7 +858,7 @@ export async function executeConnector(
         ecosystem === 'pypi'
           ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`
           : `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
-      const res = await fetchWithPolicy(connector, effectiveUrl);
+      const res = await fetchWithPolicy(connector, effectiveUrl, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Registri paket merespons HTTP ${res.status}.`);
       const data = JSON.parse(res.text) as Record<string, unknown>;
       const latestVersion =
@@ -669,11 +884,17 @@ export async function executeConnector(
     } else if (connector.id === 'osv_api') {
       const pkg = String(input.params.packageName || 'lodash').trim();
       const ecosystem = String(input.params.ecosystem || 'npm');
-      const res = await fetchWithPolicy(connector, connector.endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ package: { name: pkg, ecosystem } }),
-      });
+      const res = await fetchWithPolicy(
+        connector,
+        connector.endpoint,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ package: { name: pkg, ecosystem } }),
+        },
+        2,
+        policyOpts
+      );
       if (res.status >= 400) throw new Error(`OSV API merespons HTTP ${res.status}.`);
       const data = JSON.parse(res.text) as {
         vulns?: Array<{ id: string; summary?: string; published?: string }>;
@@ -711,7 +932,7 @@ export async function executeConnector(
       const url = `https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q=${encodeURIComponent(
         q
       )}&site=stackoverflow&pagesize=5`;
-      const res = await fetchWithPolicy(connector, url);
+      const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`StackExchange API merespons HTTP ${res.status}.`);
       const data = JSON.parse(res.text) as {
         items?: Array<{ title?: string; link?: string; creation_date?: number; score?: number }>;
@@ -735,7 +956,7 @@ export async function executeConnector(
       summary = `${docs.length} diskusi teknis StackOverflow diambil.`;
     } else if (connector.id === 'public_url_fetch') {
       const targetUrl = String(input.params.url || 'https://example.org').trim();
-      const res = await fetchWithPolicy(connector, targetUrl);
+      const res = await fetchWithPolicy(connector, targetUrl, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Host publik merespons HTTP ${res.status}.`);
       const titleMatch = res.text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
       const title = titleMatch ? stripHtmlTags(titleMatch[1]) : targetUrl;
@@ -772,19 +993,22 @@ export async function executeConnector(
       rawSummary: summary,
     };
   } catch (err) {
-    const cur = circuitBreakers.get(connector.id) ?? { failures: 0, openedUntil: 0 };
-    const nextFailures = cur.failures + 1;
-    circuitBreakers.set(connector.id, {
-      failures: nextFailures,
-      openedUntil: nextFailures >= 3 ? Date.now() + 30_000 : 0,
-    });
-
     const msg = err instanceof Error ? err.message : 'Kegagalan eksekusi konektor.';
-    const isRateLimited = msg.includes('429');
+    const isAborted = input.abortSignal?.aborted || msg.includes('AbortSignal');
+    if (!isAborted) {
+      const cur = circuitBreakers.get(connector.id) ?? { failures: 0, openedUntil: 0 };
+      const nextFailures = cur.failures + 1;
+      circuitBreakers.set(connector.id, {
+        failures: nextFailures,
+        openedUntil: nextFailures >= 3 ? Date.now() + 30_000 : 0,
+      });
+    }
+
+    const isRateLimited = msg.includes('429') || msg.includes('RATE_LIMITED');
     return {
       connectorId: connector.id,
       requestSignature,
-      status: isRateLimited ? 'RATE_LIMITED' : 'FAILED',
+      status: isAborted ? 'CANCELLED' : isRateLimited ? 'RATE_LIMITED' : 'FAILED',
       cached: false,
       executionTimeMs: Date.now() - started,
       documents: [],

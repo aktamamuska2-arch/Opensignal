@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getAllAgentStatuses } from '@/lib/agents/groq-config';
+import { recordAudit, requireAuth } from '@/lib/auth/session';
 import { getRepository } from '@/lib/db/sqlite';
 
 const UpdateAgentConfigSchema = z.object({
@@ -23,7 +24,10 @@ const UpdateAgentConfigSchema = z.object({
     .optional(),
 });
 
-export async function GET() {
+export async function GET(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
   const repo = getRepository();
   return NextResponse.json({
     agents: getAllAgentStatuses(),
@@ -32,6 +36,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const body = await req.json();
     const parsed = UpdateAgentConfigSchema.safeParse(body);
@@ -72,6 +79,15 @@ export async function POST(req: NextRequest) {
     if (parsed.data.globalSettings) {
       repo.saveGlobalSettings(parsed.data.globalSettings);
     }
+
+    recordAudit({
+      req,
+      actorId: auth.session.actorId,
+      action: 'UPDATE_AGENT_CONFIG',
+      resourceType: 'agent_config',
+      resourceId: 'groq',
+      status: 'ALLOW',
+    });
 
     return NextResponse.json({
       ok: true,

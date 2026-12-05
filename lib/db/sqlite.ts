@@ -1,24 +1,14 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { buildDemoInvestigationBundle } from './seed';
-
-interface SqliteStatement {
-  get(...params: unknown[]): unknown;
-  all(...params: unknown[]): unknown[];
-  run(...params: unknown[]): { changes: number | bigint };
-}
-
-interface SqliteDatabase {
-  exec(sql: string): void;
-  prepare(sql: string): SqliteStatement;
-}
-
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as {
-  DatabaseSync: new (path: string) => SqliteDatabase;
-};
+import { runSqliteMigrations, type SqliteDatabaseLike } from './migrations';
+import { decryptSecretAtRest, encryptSecretAtRest, redactSecrets } from '@/lib/opensignal/security';
 import type {
+  AuthCredentialRecord,
+  CheckpointRow,
+  CheckpointWriteRow,
   InvestigationBundle,
   InvestigationRepository,
   RuntimeGlobalSettings,
@@ -27,15 +17,32 @@ import type {
 import type {
   AgentRole,
   AgentRunRecord,
+  ApprovalRecord,
+  AuditLogRecord,
+  BranchProposalRecord,
   ClaimRecord,
   ConnectorRunRecord,
   DocumentRecord,
   EntityRecord,
   EvidenceRecord,
+  ExecutionEventRecord,
   ExecutionLogRecord,
   InvestigationRecord,
+  InvestigationRunRecord,
   RelationshipRecord,
+  RuntimeTaskRecord,
+  WorkflowTemplateRecord,
+  WorkflowVersionRecord,
 } from '@/lib/opensignal/types';
+
+interface SqliteClosableDatabase extends SqliteDatabaseLike {
+  close?: () => void;
+}
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite') as {
+  DatabaseSync: new (path: string) => SqliteClosableDatabase;
+};
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -46,173 +53,48 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-export class SqliteInvestigationRepository implements InvestigationRepository {
-  private db: SqliteDatabase;
+export function resolveSqlitePath(explicitPath?: string): string {
+  const chosen =
+    explicitPath?.trim() ||
+    process.env.OPENSIGNAL_DB_PATH?.trim() ||
+    path.join(process.cwd(), '.data', 'opensignal.sqlite');
 
-  constructor(dbPath?: string) {
-    const resolvedPath =
-      dbPath ||
-      process.env.OPENSIGNAL_DB_PATH ||
-      path.join('/tmp', 'opensignal.sqlite');
+  if (chosen === ':memory:') return chosen;
 
-    const dir = path.dirname(resolvedPath);
+  const dir = path.dirname(chosen);
+  try {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
+    fs.accessSync(dir, fs.constants.W_OK);
+    return chosen;
+  } catch {
+    const fallback = path.join('/tmp', 'opensignal.sqlite');
+    const fbDir = path.dirname(fallback);
+    if (!fs.existsSync(fbDir)) fs.mkdirSync(fbDir, { recursive: true });
+    return fallback;
+  }
+}
 
-    this.db = new DatabaseSync(resolvedPath);
+export class SqliteInvestigationRepository implements InvestigationRepository {
+  private db: SqliteClosableDatabase;
+  public readonly resolvedPath: string;
+
+  constructor(dbPath?: string) {
+    this.resolvedPath = resolveSqlitePath(dbPath);
+    this.db = new DatabaseSync(this.resolvedPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.initSchema();
+    runSqliteMigrations(this.db);
     this.seedIfEmpty();
   }
 
-  private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS investigations (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        objective TEXT NOT NULL,
-        scope_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        workflow_nodes_json TEXT NOT NULL,
-        workflow_edges_json TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS entities (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        entity_type TEXT NOT NULL,
-        canonical_value TEXT NOT NULL,
-        display_name TEXT NOT NULL,
-        first_seen TEXT NOT NULL,
-        last_seen TEXT NOT NULL,
-        properties_json TEXT NOT NULL,
-        evidence_ids_json TEXT NOT NULL,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS documents (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        source_id TEXT NOT NULL,
-        source_name TEXT NOT NULL,
-        title TEXT NOT NULL,
-        canonical_url TEXT NOT NULL,
-        published_at TEXT,
-        collected_at TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        language TEXT NOT NULL,
-        content_reference TEXT NOT NULL,
-        raw_excerpt TEXT NOT NULL,
-        collection_metadata_json TEXT NOT NULL,
-        injection_flagged INTEGER NOT NULL DEFAULT 0,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS evidence (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        document_id TEXT NOT NULL,
-        excerpt TEXT NOT NULL,
-        location_in_source TEXT NOT NULL,
-        supporting_claim_ids_json TEXT NOT NULL,
-        provenance_json TEXT NOT NULL,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS claims (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        assertion TEXT NOT NULL,
-        epistemic_status TEXT NOT NULL,
-        verification_status TEXT NOT NULL,
-        confidence REAL NOT NULL,
-        evidence_ids_json TEXT NOT NULL,
-        auditor_notes TEXT,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS relationships (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        source_entity_id TEXT NOT NULL,
-        target_entity_id TEXT NOT NULL,
-        relationship_type TEXT NOT NULL,
-        status TEXT NOT NULL,
-        confidence REAL NOT NULL,
-        evidence_ids_json TEXT NOT NULL,
-        source_name TEXT NOT NULL,
-        observation_timestamp TEXT NOT NULL,
-        epistemic_status TEXT NOT NULL,
-        is_demo INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS agent_runs (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        agent_role TEXT NOT NULL,
-        model TEXT NOT NULL,
-        start_time TEXT NOT NULL,
-        end_time TEXT,
-        execution_status TEXT NOT NULL,
-        token_usage_json TEXT NOT NULL,
-        input_reference TEXT NOT NULL,
-        output_reference TEXT NOT NULL,
-        output_json TEXT,
-        error_message TEXT,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS connector_runs (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        connector_id TEXT NOT NULL,
-        request_signature TEXT NOT NULL,
-        execution_status TEXT NOT NULL,
-        collection_count INTEGER NOT NULL,
-        execution_time_ms INTEGER NOT NULL,
-        cached INTEGER NOT NULL DEFAULT 0,
-        error_details TEXT,
-        created_at TEXT NOT NULL,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS workflow_logs (
-        id TEXT PRIMARY KEY,
-        investigation_id TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        level TEXT NOT NULL,
-        source TEXT NOT NULL,
-        message TEXT NOT NULL,
-        details TEXT,
-        FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE
-      );
-
-      CREATE TABLE IF NOT EXISTS agent_settings (
-        role TEXT PRIMARY KEY,
-        runtime_api_key TEXT,
-        model TEXT NOT NULL,
-        max_tokens_budget INTEGER NOT NULL DEFAULT 4096,
-        last_tested_at TEXT,
-        last_test_ok INTEGER,
-        last_test_error TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS global_settings (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        shared_key_fallback_enabled INTEGER NOT NULL DEFAULT 0,
-        max_orchestrator_rounds INTEGER NOT NULL DEFAULT 3
-      );
-    `);
+  close(): void {
+    try {
+      this.db.close?.();
+    } catch {
+      // ignore close errors
+    }
   }
 
   private seedIfEmpty(): void {
@@ -221,7 +103,10 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       .get() as { cnt: number };
     if (countRow.cnt === 0) {
       const bundle = buildDemoInvestigationBundle();
-      this.createInvestigation(bundle.investigation);
+      this.createInvestigation({
+        ...bundle.investigation,
+        owner_id: 'default-analyst',
+      });
       for (const doc of bundle.documents) this.insertDocument(doc);
       for (const ev of bundle.evidence) this.insertEvidence(ev);
       for (const ent of bundle.entities) this.upsertEntity(ent);
@@ -230,6 +115,34 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       for (const ar of bundle.agentRuns) this.insertAgentRun(ar);
       for (const cr of bundle.connectorRuns) this.insertConnectorRun(cr);
       for (const lg of bundle.logs) this.insertLog(lg);
+    }
+
+    // Backfill v1 immutable workflow version for any investigation missing versions
+    const invsWithoutVer = this.db
+      .prepare(
+        `SELECT i.* FROM investigations i
+         LEFT JOIN workflow_versions v ON v.investigation_id = i.id
+         WHERE v.id IS NULL`
+      )
+      .all() as Record<string, unknown>[];
+
+    for (const row of invsWithoutVer) {
+      const inv = this.rowToInvestigation(row);
+      const versionId = `ver-${crypto.randomUUID().slice(0, 12)}`;
+      this.createWorkflowVersion({
+        id: versionId,
+        investigation_id: inv.id,
+        version_number: 1,
+        label: inv.is_demo ? 'v1 (Contoh Bawaan)' : 'v1 (Awal)',
+        nodes: inv.workflow_nodes,
+        edges: inv.workflow_edges,
+        created_by: inv.owner_id || 'default-analyst',
+        is_published: true,
+        created_at: inv.created_at,
+      });
+      this.db
+        .prepare('UPDATE investigations SET active_version_id = ? WHERE id = ?')
+        .run(versionId, inv.id);
     }
 
     const gRow = this.db
@@ -249,7 +162,6 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       auditor: process.env.GROQ_AUDITOR_MODEL || 'qwen/qwen3.8-27b',
     };
 
-    // Migrate any legacy llama or older default models to qwen/qwen3.8-27b
     try {
       this.db
         .prepare(
@@ -257,7 +169,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         )
         .run();
     } catch {
-      // ignore if table newly initialized
+      // ignore
     }
 
     for (const role of ['recon', 'analyst', 'auditor'] as AgentRole[]) {
@@ -272,6 +184,165 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
           .run(role, defaultModels[role]);
       }
     }
+
+    const tplCount = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM workflow_templates')
+      .get() as { cnt: number };
+    if (tplCount.cnt === 0) {
+      const now = new Date().toISOString();
+      const builtins: WorkflowTemplateRecord[] = [
+        {
+          id: 'tpl-domain-infra',
+          name: 'Pemetaan Infrastruktur Domain & Arsip',
+          description: 'Pipeline paralel DoH DNS + Wayback Machine → Normalisasi → NER + Analyst → Auditor.',
+          category: 'Infrastruktur',
+          created_by: 'system',
+          is_builtin: true,
+          created_at: now,
+          nodes: [
+            {
+              id: 'tpl-dns',
+              type: 'osintNode',
+              position: { x: 40, y: 60 },
+              data: {
+                nodeType: 'acq_dns',
+                label: 'Lookup DNS (DoH)',
+                category: 'acquisition',
+                connectorId: 'google_doh',
+                status: 'IDLE',
+                config: { target: 'example.org', recordTypes: 'A,MX,TXT,NS', provider: 'google' },
+              },
+            },
+            {
+              id: 'tpl-wb',
+              type: 'osintNode',
+              position: { x: 40, y: 220 },
+              data: {
+                nodeType: 'acq_archive',
+                label: 'Arsip Historis Wayback',
+                category: 'acquisition',
+                connectorId: 'wayback_available',
+                status: 'IDLE',
+                config: { url: 'example.org', limit: 10 },
+              },
+            },
+            {
+              id: 'tpl-norm',
+              type: 'osintNode',
+              position: { x: 360, y: 140 },
+              data: {
+                nodeType: 'proc_normalizer',
+                label: 'Normalisasi Konten',
+                category: 'processing',
+                status: 'IDLE',
+                config: { isolatePromptInjection: true },
+              },
+            },
+            {
+              id: 'tpl-analyst',
+              type: 'osintNode',
+              position: { x: 680, y: 140 },
+              data: {
+                nodeType: 'intel_analyst',
+                label: 'Agen 02: Analyst Agent',
+                category: 'intelligence',
+                agentRole: 'analyst',
+                status: 'IDLE',
+                config: { strictEvidenceCitations: true },
+              },
+            },
+            {
+              id: 'tpl-auditor',
+              type: 'osintNode',
+              position: { x: 1000, y: 140 },
+              data: {
+                nodeType: 'intel_auditor',
+                label: 'Agen 03: Auditor Agent',
+                category: 'intelligence',
+                agentRole: 'auditor',
+                status: 'IDLE',
+                config: { challengeClaims: true },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e-dns-norm', source: 'tpl-dns', target: 'tpl-norm', label: 'DNS' },
+            { id: 'e-wb-norm', source: 'tpl-wb', target: 'tpl-norm', label: 'Arsip' },
+            { id: 'e-norm-ana', source: 'tpl-norm', target: 'tpl-analyst', label: 'Bukti' },
+            { id: 'e-ana-aud', source: 'tpl-analyst', target: 'tpl-auditor', label: 'Temuan' },
+          ],
+        },
+        {
+          id: 'tpl-software-cve',
+          name: 'Audit Rantai Pasok Paket & CVE (OSV)',
+          description: 'Mengambil metadata npm/PyPI dan advisori kerentanan OSV, dilanjutkan ekstraksi entitas.',
+          category: 'Keamanan Perangkat Lunak',
+          created_by: 'system',
+          is_builtin: true,
+          created_at: now,
+          nodes: [
+            {
+              id: 'tpl-pkg',
+              type: 'osintNode',
+              position: { x: 40, y: 60 },
+              data: {
+                nodeType: 'acq_package',
+                label: 'Registri Paket (PyPI/npm)',
+                category: 'acquisition',
+                connectorId: 'npm_registry',
+                status: 'IDLE',
+                config: { ecosystem: 'npm', packageName: 'lodash' },
+              },
+            },
+            {
+              id: 'tpl-osv',
+              type: 'osintNode',
+              position: { x: 40, y: 220 },
+              data: {
+                nodeType: 'acq_vuln',
+                label: 'Pencarian Kerentanan OSV',
+                category: 'acquisition',
+                connectorId: 'osv_api',
+                status: 'IDLE',
+                config: { ecosystem: 'npm', packageName: 'lodash' },
+              },
+            },
+            {
+              id: 'tpl-norm',
+              type: 'osintNode',
+              position: { x: 360, y: 140 },
+              data: {
+                nodeType: 'proc_normalizer',
+                label: 'Normalisasi Konten',
+                category: 'processing',
+                status: 'IDLE',
+                config: { isolatePromptInjection: true },
+              },
+            },
+            {
+              id: 'tpl-ner',
+              type: 'osintNode',
+              position: { x: 680, y: 140 },
+              data: {
+                nodeType: 'proc_entity_extract',
+                label: 'Ekstraksi Entitas (NER)',
+                category: 'processing',
+                status: 'IDLE',
+                config: { extractDomains: true, extractIps: true, extractCves: true },
+              },
+            },
+          ],
+          edges: [
+            { id: 'e-pkg-norm', source: 'tpl-pkg', target: 'tpl-norm', label: 'Paket' },
+            { id: 'e-osv-norm', source: 'tpl-osv', target: 'tpl-norm', label: 'CVE' },
+            { id: 'e-norm-ner', source: 'tpl-norm', target: 'tpl-ner', label: 'Bukti' },
+          ],
+        },
+      ];
+      for (const tpl of builtins) {
+        this.createWorkflowTemplate(tpl);
+      }
+    }
   }
 
   private rowToInvestigation(row: Record<string, unknown>): InvestigationRecord {
@@ -282,6 +353,8 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       scope: safeJsonParse(String(row.scope_json), []),
       status: String(row.status) as InvestigationRecord['status'],
       is_demo: Boolean(row.is_demo),
+      owner_id: row.owner_id ? String(row.owner_id) : 'default-analyst',
+      active_version_id: row.active_version_id ? String(row.active_version_id) : null,
       created_at: String(row.created_at),
       updated_at: String(row.updated_at),
       workflow_nodes: safeJsonParse(String(row.workflow_nodes_json), []),
@@ -289,10 +362,16 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
     };
   }
 
-  listInvestigations(): InvestigationRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM investigations ORDER BY updated_at DESC')
-      .all() as Record<string, unknown>[];
+  listInvestigations(ownerId?: string): InvestigationRecord[] {
+    const rows = ownerId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM investigations WHERE owner_id = ? OR owner_id = 'default-analyst' ORDER BY updated_at DESC"
+          )
+          .all(ownerId) as Record<string, unknown>[])
+      : (this.db
+          .prepare('SELECT * FROM investigations ORDER BY updated_at DESC')
+          .all() as Record<string, unknown>[]);
     return rows.map((r) => this.rowToInvestigation(r));
   }
 
@@ -471,14 +550,18 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       agentRuns,
       connectorRuns,
       logs,
+      versions: this.listWorkflowVersions(id),
+      runs: this.listInvestigationRuns(id),
+      proposals: this.listBranchProposals(id),
     };
   }
 
   createInvestigation(inv: InvestigationRecord): InvestigationRecord {
+    const ownerId = inv.owner_id || 'default-analyst';
     this.db
       .prepare(
-        `INSERT INTO investigations (id, title, objective, scope_json, status, is_demo, created_at, updated_at, workflow_nodes_json, workflow_edges_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO investigations (id, title, objective, scope_json, status, is_demo, owner_id, active_version_id, created_at, updated_at, workflow_nodes_json, workflow_edges_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         inv.id,
@@ -487,12 +570,36 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         JSON.stringify(inv.scope),
         inv.status,
         inv.is_demo ? 1 : 0,
+        ownerId,
+        inv.active_version_id ?? null,
         inv.created_at,
         inv.updated_at,
         JSON.stringify(inv.workflow_nodes),
         JSON.stringify(inv.workflow_edges)
       );
-    return inv;
+
+    // Ensure an initial immutable WorkflowVersion v1 exists immediately
+    const existingVers = this.listWorkflowVersions(inv.id);
+    if (existingVers.length === 0) {
+      const versionId = inv.active_version_id || `ver-${crypto.randomUUID().slice(0, 12)}`;
+      this.createWorkflowVersion({
+        id: versionId,
+        investigation_id: inv.id,
+        version_number: 1,
+        label: inv.is_demo ? 'v1 (Contoh Bawaan)' : 'v1 (Awal)',
+        nodes: inv.workflow_nodes,
+        edges: inv.workflow_edges,
+        created_by: ownerId,
+        is_published: true,
+        created_at: inv.created_at,
+      });
+      this.db
+        .prepare('UPDATE investigations SET active_version_id = ? WHERE id = ?')
+        .run(versionId, inv.id);
+      inv.active_version_id = versionId;
+    }
+
+    return { ...inv, owner_id: ownerId };
   }
 
   updateInvestigation(
@@ -500,7 +607,14 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
     patch: Partial<
       Pick<
         InvestigationRecord,
-        'title' | 'objective' | 'scope' | 'status' | 'workflow_nodes' | 'workflow_edges'
+        | 'title'
+        | 'objective'
+        | 'scope'
+        | 'status'
+        | 'workflow_nodes'
+        | 'workflow_edges'
+        | 'active_version_id'
+        | 'owner_id'
       >
     >
   ): InvestigationRecord | null {
@@ -519,7 +633,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
     this.db
       .prepare(
         `UPDATE investigations
-         SET title = ?, objective = ?, scope_json = ?, status = ?, updated_at = ?, workflow_nodes_json = ?, workflow_edges_json = ?
+         SET title = ?, objective = ?, scope_json = ?, status = ?, owner_id = ?, active_version_id = ?, updated_at = ?, workflow_nodes_json = ?, workflow_edges_json = ?
          WHERE id = ?`
       )
       .run(
@@ -527,6 +641,8 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         updated.objective,
         JSON.stringify(updated.scope),
         updated.status,
+        updated.owner_id || 'default-analyst',
+        updated.active_version_id ?? null,
         updated.updated_at,
         JSON.stringify(updated.workflow_nodes),
         JSON.stringify(updated.workflow_edges),
@@ -683,7 +799,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         run.input_reference,
         run.output_reference,
         run.output_json ? JSON.stringify(run.output_json) : null,
-        run.error_message ?? null
+        run.error_message ? redactSecrets(run.error_message) : null
       );
   }
 
@@ -702,7 +818,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         run.collection_count,
         run.execution_time_ms,
         run.cached ? 1 : 0,
-        run.error_details ?? null,
+        run.error_details ? redactSecrets(run.error_details) : null,
         run.created_at
       );
   }
@@ -719,8 +835,8 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         log.timestamp,
         log.level,
         log.source,
-        log.message,
-        log.details ?? null
+        redactSecrets(log.message),
+        log.details ? redactSecrets(log.details) : null
       );
   }
 
@@ -747,13 +863,17 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
         lastTestError: null,
       };
     }
+    const rawStoredKey = row.runtime_api_key ? String(row.runtime_api_key) : null;
     return {
       role,
-      runtimeApiKey: row.runtime_api_key ? String(row.runtime_api_key) : null,
+      runtimeApiKey: decryptSecretAtRest(rawStoredKey),
       model: String(row.model),
       maxTokensBudget: Number(row.max_tokens_budget),
       lastTestedAt: row.last_tested_at ? String(row.last_tested_at) : null,
-      lastTestOk: row.last_test_ok === null || row.last_test_ok === undefined ? null : Boolean(row.last_test_ok),
+      lastTestOk:
+        row.last_test_ok === null || row.last_test_ok === undefined
+          ? null
+          : Boolean(row.last_test_ok),
       lastTestError: row.last_test_error ? String(row.last_test_error) : null,
     };
   }
@@ -764,6 +884,10 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       ...current,
       ...settings,
     };
+    const encryptedKey = next.runtimeApiKey?.trim()
+      ? encryptSecretAtRest(next.runtimeApiKey.trim())
+      : null;
+
     this.db
       .prepare(
         `INSERT INTO agent_settings (role, runtime_api_key, model, max_tokens_budget, last_tested_at, last_test_ok, last_test_error)
@@ -778,12 +902,12 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       )
       .run(
         next.role,
-        next.runtimeApiKey,
+        encryptedKey,
         next.model,
         next.maxTokensBudget,
         next.lastTestedAt,
         next.lastTestOk === null ? null : next.lastTestOk ? 1 : 0,
-        next.lastTestError
+        next.lastTestError ? redactSecrets(next.lastTestError) : null
       );
   }
 
@@ -809,13 +933,759 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       )
       .run(next.sharedKeyFallbackEnabled ? 1 : 0, next.maxOrchestratorRounds);
   }
+
+  // ===== Immutable Workflow Versions =====
+
+  private rowToVersion(row: Record<string, unknown>): WorkflowVersionRecord {
+    return {
+      id: String(row.id),
+      investigation_id: String(row.investigation_id),
+      version_number: Number(row.version_number),
+      label: String(row.label),
+      nodes: safeJsonParse(String(row.nodes_json), []),
+      edges: safeJsonParse(String(row.edges_json), []),
+      created_by: String(row.created_by),
+      is_published: Boolean(row.is_published),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listWorkflowVersions(investigationId: string): WorkflowVersionRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM workflow_versions WHERE investigation_id = ? ORDER BY version_number DESC'
+      )
+      .all(investigationId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToVersion(r));
+  }
+
+  getWorkflowVersion(versionId: string): WorkflowVersionRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM workflow_versions WHERE id = ?')
+      .get(versionId) as Record<string, unknown> | undefined;
+    return row ? this.rowToVersion(row) : null;
+  }
+
+  createWorkflowVersion(version: WorkflowVersionRecord): WorkflowVersionRecord {
+    this.db
+      .prepare(
+        `INSERT INTO workflow_versions (id, investigation_id, version_number, label, nodes_json, edges_json, created_by, is_published, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        version.id,
+        version.investigation_id,
+        version.version_number,
+        version.label,
+        JSON.stringify(version.nodes),
+        JSON.stringify(version.edges),
+        version.created_by,
+        version.is_published ? 1 : 0,
+        version.created_at
+      );
+    return version;
+  }
+
+  mutateWorkflowVersion(_versionId: string, _patch: Record<string, unknown>): never {
+    throw new Error(
+      'WorkflowVersion bersifat immutable dan tidak dapat diubah setelah diterbitkan. Terbitkan versi baru.'
+    );
+  }
+
+  // ===== Investigation Runs & Runtime Tasks =====
+
+  private rowToRun(row: Record<string, unknown>): InvestigationRunRecord {
+    return {
+      id: String(row.id),
+      investigation_id: String(row.investigation_id),
+      workflow_version_id: String(row.workflow_version_id),
+      thread_id: String(row.thread_id),
+      parent_run_id: row.parent_run_id ? String(row.parent_run_id) : null,
+      forked_from_event_seq:
+        row.forked_from_event_seq === null || row.forked_from_event_seq === undefined
+          ? null
+          : Number(row.forked_from_event_seq),
+      autonomy_mode: String(row.autonomy_mode) as InvestigationRunRecord['autonomy_mode'],
+      status: String(row.status) as InvestigationRunRecord['status'],
+      guardrails: safeJsonParse(String(row.guardrails_json), {
+        maxRounds: 3,
+        maxConnectorCalls: 15,
+        maxTokensBudget: 24000,
+        maxParallelTasks: 4,
+      }),
+      current_round: Number(row.current_round),
+      connector_calls_used: Number(row.connector_calls_used),
+      tokens_used: Number(row.tokens_used),
+      error_message: row.error_message ? String(row.error_message) : null,
+      started_at: String(row.started_at),
+      ended_at: row.ended_at ? String(row.ended_at) : null,
+    };
+  }
+
+  listInvestigationRuns(investigationId: string): InvestigationRunRecord[] {
+    const rows = this.db
+      .prepare(
+        'SELECT * FROM investigation_runs WHERE investigation_id = ? ORDER BY started_at DESC'
+      )
+      .all(investigationId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToRun(r));
+  }
+
+  getInvestigationRun(runId: string): InvestigationRunRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM investigation_runs WHERE id = ?')
+      .get(runId) as Record<string, unknown> | undefined;
+    return row ? this.rowToRun(row) : null;
+  }
+
+  createInvestigationRun(run: InvestigationRunRecord): InvestigationRunRecord {
+    this.db
+      .prepare(
+        `INSERT INTO investigation_runs (id, investigation_id, workflow_version_id, thread_id, parent_run_id, forked_from_event_seq, autonomy_mode, status, guardrails_json, current_round, connector_calls_used, tokens_used, error_message, started_at, ended_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        run.id,
+        run.investigation_id,
+        run.workflow_version_id,
+        run.thread_id,
+        run.parent_run_id,
+        run.forked_from_event_seq,
+        run.autonomy_mode,
+        run.status,
+        JSON.stringify(run.guardrails),
+        run.current_round,
+        run.connector_calls_used,
+        run.tokens_used,
+        run.error_message ? redactSecrets(run.error_message) : null,
+        run.started_at,
+        run.ended_at
+      );
+    return run;
+  }
+
+  updateInvestigationRun(
+    runId: string,
+    patch: Partial<InvestigationRunRecord>
+  ): InvestigationRunRecord | null {
+    const cur = this.getInvestigationRun(runId);
+    if (!cur) return null;
+    const next: InvestigationRunRecord = { ...cur, ...patch };
+    this.db
+      .prepare(
+        `UPDATE investigation_runs
+         SET status = ?, guardrails_json = ?, current_round = ?, connector_calls_used = ?, tokens_used = ?, error_message = ?, ended_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        next.status,
+        JSON.stringify(next.guardrails),
+        next.current_round,
+        next.connector_calls_used,
+        next.tokens_used,
+        next.error_message ? redactSecrets(next.error_message) : null,
+        next.ended_at,
+        runId
+      );
+    return next;
+  }
+
+  private rowToTask(row: Record<string, unknown>): RuntimeTaskRecord {
+    return {
+      id: String(row.id),
+      run_id: String(row.run_id),
+      investigation_id: String(row.investigation_id),
+      blueprint_node_id: row.blueprint_node_id ? String(row.blueprint_node_id) : null,
+      parent_task_id: row.parent_task_id ? String(row.parent_task_id) : null,
+      node_type: String(row.node_type),
+      label: String(row.label),
+      category: String(row.category) as RuntimeTaskRecord['category'],
+      connector_id: row.connector_id ? String(row.connector_id) : null,
+      agent_role: row.agent_role ? (String(row.agent_role) as AgentRole) : null,
+      params: safeJsonParse(String(row.params_json), {}),
+      stage_index: Number(row.stage_index),
+      attempt: Number(row.attempt),
+      idempotency_key: String(row.idempotency_key),
+      status: String(row.status) as RuntimeTaskRecord['status'],
+      output_preview: row.output_preview ? String(row.output_preview) : null,
+      error_message: row.error_message ? String(row.error_message) : null,
+      execution_ms:
+        row.execution_ms === null || row.execution_ms === undefined
+          ? null
+          : Number(row.execution_ms),
+      evidence_count: Number(row.evidence_count || 0),
+      provenance_source: row.provenance_source ? String(row.provenance_source) : null,
+      started_at: row.started_at ? String(row.started_at) : null,
+      ended_at: row.ended_at ? String(row.ended_at) : null,
+    };
+  }
+
+  listRuntimeTasks(runId: string): RuntimeTaskRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM runtime_tasks WHERE run_id = ? ORDER BY stage_index ASC, id ASC')
+      .all(runId) as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTask(r));
+  }
+
+  getRuntimeTask(taskId: string): RuntimeTaskRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM runtime_tasks WHERE id = ?')
+      .get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.rowToTask(row) : null;
+  }
+
+  getRuntimeTaskByIdempotencyKey(runId: string, key: string): RuntimeTaskRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM runtime_tasks WHERE run_id = ? AND idempotency_key = ?')
+      .get(runId, key) as Record<string, unknown> | undefined;
+    return row ? this.rowToTask(row) : null;
+  }
+
+  upsertRuntimeTask(task: RuntimeTaskRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO runtime_tasks (
+           id, run_id, investigation_id, blueprint_node_id, parent_task_id, node_type, label,
+           category, connector_id, agent_role, params_json, stage_index, attempt, idempotency_key,
+           status, output_preview, error_message, execution_ms, evidence_count, provenance_source,
+           started_at, ended_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           attempt = excluded.attempt,
+           status = excluded.status,
+           output_preview = excluded.output_preview,
+           error_message = excluded.error_message,
+           execution_ms = excluded.execution_ms,
+           evidence_count = excluded.evidence_count,
+           provenance_source = excluded.provenance_source,
+           started_at = excluded.started_at,
+           ended_at = excluded.ended_at`
+      )
+      .run(
+        task.id,
+        task.run_id,
+        task.investigation_id,
+        task.blueprint_node_id,
+        task.parent_task_id,
+        task.node_type,
+        task.label,
+        task.category,
+        task.connector_id,
+        task.agent_role,
+        JSON.stringify(task.params),
+        task.stage_index,
+        task.attempt,
+        task.idempotency_key,
+        task.status,
+        task.output_preview ? redactSecrets(task.output_preview) : null,
+        task.error_message ? redactSecrets(task.error_message) : null,
+        task.execution_ms,
+        task.evidence_count,
+        task.provenance_source,
+        task.started_at,
+        task.ended_at
+      );
+  }
+
+  // ===== Append-Only Execution Events =====
+
+  appendExecutionEvent(event: Omit<ExecutionEventRecord, 'seq'>): ExecutionEventRecord {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM execution_events WHERE run_id = ?')
+        .get(event.run_id) as { max_seq: number };
+      const nextSeq = Number(row.max_seq) + 1;
+      const safePayloadStr = redactSecrets(JSON.stringify(event.payload));
+      const full: ExecutionEventRecord = {
+        ...event,
+        seq: nextSeq,
+        payload: safeJsonParse(safePayloadStr, event.payload),
+      };
+
+      this.db
+        .prepare(
+          `INSERT INTO execution_events (id, run_id, investigation_id, seq, event_type, task_id, blueprint_node_id, payload_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          full.id,
+          full.run_id,
+          full.investigation_id,
+          full.seq,
+          full.event_type,
+          full.task_id,
+          full.blueprint_node_id,
+          safePayloadStr,
+          full.created_at
+        );
+      this.db.exec('COMMIT;');
+      return full;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  listExecutionEvents(runId: string, afterSeq = 0): ExecutionEventRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM execution_events WHERE run_id = ? AND seq > ? ORDER BY seq ASC')
+      .all(runId, afterSeq) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      run_id: String(r.run_id),
+      investigation_id: String(r.investigation_id),
+      seq: Number(r.seq),
+      event_type: String(r.event_type) as ExecutionEventRecord['event_type'],
+      task_id: r.task_id ? String(r.task_id) : null,
+      blueprint_node_id: r.blueprint_node_id ? String(r.blueprint_node_id) : null,
+      payload: safeJsonParse(String(r.payload_json), {}),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  getLatestExecutionSeq(runId: string): number {
+    const row = this.db
+      .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM execution_events WHERE run_id = ?')
+      .get(runId) as { max_seq: number };
+    return Number(row.max_seq);
+  }
+
+  // ===== Branch Proposals & Approvals =====
+
+  private rowToProposal(row: Record<string, unknown>): BranchProposalRecord {
+    return {
+      id: String(row.id),
+      run_id: String(row.run_id),
+      investigation_id: String(row.investigation_id),
+      proposed_by: String(row.proposed_by) as BranchProposalRecord['proposed_by'],
+      action_type: String(row.action_type) as BranchProposalRecord['action_type'],
+      connector_id: String(row.connector_id),
+      label: String(row.label),
+      rationale: String(row.rationale),
+      params: safeJsonParse(String(row.params_json), {}),
+      status: String(row.status) as BranchProposalRecord['status'],
+      resolved_by: row.resolved_by ? String(row.resolved_by) : null,
+      resolved_at: row.resolved_at ? String(row.resolved_at) : null,
+      created_at: String(row.created_at),
+    };
+  }
+
+  listBranchProposals(investigationId: string, runId?: string): BranchProposalRecord[] {
+    const rows = runId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM branch_proposals WHERE investigation_id = ? AND run_id = ? ORDER BY created_at DESC'
+          )
+          .all(investigationId, runId) as Record<string, unknown>[])
+      : (this.db
+          .prepare(
+            'SELECT * FROM branch_proposals WHERE investigation_id = ? ORDER BY created_at DESC'
+          )
+          .all(investigationId) as Record<string, unknown>[]);
+    return rows.map((r) => this.rowToProposal(r));
+  }
+
+  getBranchProposal(proposalId: string): BranchProposalRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM branch_proposals WHERE id = ?')
+      .get(proposalId) as Record<string, unknown> | undefined;
+    return row ? this.rowToProposal(row) : null;
+  }
+
+  createBranchProposal(proposal: BranchProposalRecord): BranchProposalRecord {
+    this.db
+      .prepare(
+        `INSERT INTO branch_proposals (id, run_id, investigation_id, proposed_by, action_type, connector_id, label, rationale, params_json, status, resolved_by, resolved_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        proposal.id,
+        proposal.run_id,
+        proposal.investigation_id,
+        proposal.proposed_by,
+        proposal.action_type,
+        proposal.connector_id,
+        proposal.label,
+        proposal.rationale,
+        JSON.stringify(proposal.params),
+        proposal.status,
+        proposal.resolved_by,
+        proposal.resolved_at,
+        proposal.created_at
+      );
+    return proposal;
+  }
+
+  updateBranchProposal(
+    proposalId: string,
+    patch: Partial<BranchProposalRecord>
+  ): BranchProposalRecord | null {
+    const cur = this.getBranchProposal(proposalId);
+    if (!cur) return null;
+    const next: BranchProposalRecord = { ...cur, ...patch };
+    this.db
+      .prepare(
+        `UPDATE branch_proposals SET status = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`
+      )
+      .run(next.status, next.resolved_by, next.resolved_at, proposalId);
+    return next;
+  }
+
+  createApproval(approval: ApprovalRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, proposal_id, run_id, investigation_id, decision, decided_by, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        approval.id,
+        approval.proposal_id,
+        approval.run_id,
+        approval.investigation_id,
+        approval.decision,
+        approval.decided_by,
+        approval.note,
+        approval.created_at
+      );
+  }
+
+  listApprovals(runId: string): ApprovalRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM approvals WHERE run_id = ? ORDER BY created_at DESC')
+      .all(runId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      proposal_id: String(r.proposal_id),
+      run_id: String(r.run_id),
+      investigation_id: String(r.investigation_id),
+      decision: String(r.decision) as ApprovalRecord['decision'],
+      decided_by: String(r.decided_by),
+      note: r.note ? String(r.note) : null,
+      created_at: String(r.created_at),
+    }));
+  }
+
+  // ===== Workflow Templates =====
+
+  private rowToTemplate(row: Record<string, unknown>): WorkflowTemplateRecord {
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      description: String(row.description),
+      category: String(row.category),
+      nodes: safeJsonParse(String(row.nodes_json), []),
+      edges: safeJsonParse(String(row.edges_json), []),
+      created_by: String(row.created_by),
+      is_builtin: Boolean(row.is_builtin),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listWorkflowTemplates(): WorkflowTemplateRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM workflow_templates ORDER BY is_builtin DESC, created_at DESC')
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToTemplate(r));
+  }
+
+  getWorkflowTemplate(id: string): WorkflowTemplateRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM workflow_templates WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToTemplate(row) : null;
+  }
+
+  createWorkflowTemplate(tpl: WorkflowTemplateRecord): WorkflowTemplateRecord {
+    this.db
+      .prepare(
+        `INSERT INTO workflow_templates (id, name, description, category, nodes_json, edges_json, created_by, is_builtin, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        tpl.id,
+        tpl.name,
+        tpl.description,
+        tpl.category,
+        JSON.stringify(tpl.nodes),
+        JSON.stringify(tpl.edges),
+        tpl.created_by,
+        tpl.is_builtin ? 1 : 0,
+        tpl.created_at
+      );
+    return tpl;
+  }
+
+  deleteWorkflowTemplate(id: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM workflow_templates WHERE id = ? AND is_builtin = 0')
+      .run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // ===== Auth & Audit Logs =====
+
+  hasAuthCredentials(): boolean {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM auth_credentials')
+      .get() as { cnt: number };
+    return Number(row.cnt) > 0;
+  }
+
+  getAuthCredentialByActor(actorId: string): AuthCredentialRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM auth_credentials WHERE actor_id = ?')
+      .get(actorId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      actor_id: String(row.actor_id),
+      salt: String(row.salt),
+      password_hash: String(row.password_hash),
+      role: String(row.role) as 'admin' | 'analyst',
+      created_at: String(row.created_at),
+      last_login_at: row.last_login_at ? String(row.last_login_at) : null,
+    };
+  }
+
+  claimAuthCredential(cred: AuthCredentialRecord): boolean {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const row = this.db
+        .prepare('SELECT COUNT(*) AS cnt FROM auth_credentials')
+        .get() as { cnt: number };
+      if (Number(row.cnt) > 0) {
+        this.db.exec('ROLLBACK;');
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO auth_credentials (id, actor_id, salt, password_hash, role, created_at, last_login_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          cred.id,
+          cred.actor_id,
+          cred.salt,
+          cred.password_hash,
+          cred.role,
+          cred.created_at,
+          cred.last_login_at
+        );
+      this.db.exec('COMMIT;');
+      return true;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  updateAuthLastLogin(actorId: string, at: string): void {
+    this.db
+      .prepare('UPDATE auth_credentials SET last_login_at = ? WHERE actor_id = ?')
+      .run(at, actorId);
+  }
+
+  insertAuditLog(entry: AuditLogRecord): void {
+    const safeDetails = redactSecrets(JSON.stringify(entry.details));
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (id, actor_id, action, resource_type, resource_id, status, ip_address, details_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.id,
+        entry.actor_id,
+        entry.action,
+        entry.resource_type,
+        entry.resource_id,
+        entry.status,
+        entry.ip_address,
+        safeDetails,
+        entry.created_at
+      );
+  }
+
+  listAuditLogs(limit = 100): AuditLogRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      actor_id: String(r.actor_id),
+      action: String(r.action),
+      resource_type: String(r.resource_type),
+      resource_id: String(r.resource_id),
+      status: String(r.status) as AuditLogRecord['status'],
+      ip_address: r.ip_address ? String(r.ip_address) : null,
+      details: safeJsonParse(String(r.details_json), {}),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  pruneOldLogs(retentionDays: number): { deletedWorkflowLogs: number; deletedAuditLogs: number } {
+    const safeDays = Math.max(1, Math.min(3650, Math.floor(retentionDays)));
+    const cutoff = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+    const res1 = this.db.prepare('DELETE FROM workflow_logs WHERE timestamp < ?').run(cutoff);
+    const res2 = this.db.prepare('DELETE FROM audit_logs WHERE created_at < ?').run(cutoff);
+    return {
+      deletedWorkflowLogs: Number(res1.changes),
+      deletedAuditLogs: Number(res2.changes),
+    };
+  }
+
+  // ===== LangGraph Checkpoints =====
+
+  putCheckpoint(row: CheckpointRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO langgraph_checkpoints (thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id, checkpoint_json, metadata_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(thread_id, checkpoint_ns, checkpoint_id) DO UPDATE SET
+           parent_checkpoint_id = excluded.parent_checkpoint_id,
+           checkpoint_json = excluded.checkpoint_json,
+           metadata_json = excluded.metadata_json`
+      )
+      .run(
+        row.thread_id,
+        row.checkpoint_ns,
+        row.checkpoint_id,
+        row.parent_checkpoint_id,
+        row.checkpoint_json,
+        row.metadata_json,
+        row.created_at
+      );
+  }
+
+  getCheckpointTuple(
+    threadId: string,
+    checkpointNs: string,
+    checkpointId?: string
+  ): CheckpointRow | null {
+    const row = checkpointId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM langgraph_checkpoints
+             WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?`
+          )
+          .get(threadId, checkpointNs, checkpointId) as Record<string, unknown> | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM langgraph_checkpoints
+             WHERE thread_id = ? AND checkpoint_ns = ?
+             ORDER BY created_at DESC, checkpoint_id DESC LIMIT 1`
+          )
+          .get(threadId, checkpointNs) as Record<string, unknown> | undefined);
+
+    if (!row) return null;
+    return {
+      thread_id: String(row.thread_id),
+      checkpoint_ns: String(row.checkpoint_ns),
+      checkpoint_id: String(row.checkpoint_id),
+      parent_checkpoint_id: row.parent_checkpoint_id ? String(row.parent_checkpoint_id) : null,
+      checkpoint_json: String(row.checkpoint_json),
+      metadata_json: String(row.metadata_json),
+      created_at: String(row.created_at),
+    };
+  }
+
+  listCheckpoints(threadId: string, checkpointNs: string, limit = 20): CheckpointRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM langgraph_checkpoints
+         WHERE thread_id = ? AND checkpoint_ns = ?
+         ORDER BY created_at DESC, checkpoint_id DESC LIMIT ?`
+      )
+      .all(threadId, checkpointNs, limit) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      thread_id: String(row.thread_id),
+      checkpoint_ns: String(row.checkpoint_ns),
+      checkpoint_id: String(row.checkpoint_id),
+      parent_checkpoint_id: row.parent_checkpoint_id ? String(row.parent_checkpoint_id) : null,
+      checkpoint_json: String(row.checkpoint_json),
+      metadata_json: String(row.metadata_json),
+      created_at: String(row.created_at),
+    }));
+  }
+
+  putCheckpointWrites(writes: CheckpointWriteRow[]): void {
+    const stmt = this.db.prepare(
+      `INSERT INTO langgraph_checkpoint_writes (thread_id, checkpoint_ns, checkpoint_id, task_id, idx, channel, type, value_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(thread_id, checkpoint_ns, checkpoint_id, task_id, idx) DO UPDATE SET
+         channel = excluded.channel,
+         type = excluded.type,
+         value_json = excluded.value_json`
+    );
+    for (const w of writes) {
+      stmt.run(
+        w.thread_id,
+        w.checkpoint_ns,
+        w.checkpoint_id,
+        w.task_id,
+        w.idx,
+        w.channel,
+        w.type,
+        w.value_json
+      );
+    }
+  }
+
+  listCheckpointWrites(
+    threadId: string,
+    checkpointNs: string,
+    checkpointId: string
+  ): CheckpointWriteRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM langgraph_checkpoint_writes
+         WHERE thread_id = ? AND checkpoint_ns = ? AND checkpoint_id = ?
+         ORDER BY idx ASC`
+      )
+      .all(threadId, checkpointNs, checkpointId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      thread_id: String(r.thread_id),
+      checkpoint_ns: String(r.checkpoint_ns),
+      checkpoint_id: String(r.checkpoint_id),
+      task_id: String(r.task_id),
+      idx: Number(r.idx),
+      channel: String(r.channel),
+      type: String(r.type),
+      value_json: String(r.value_json),
+    }));
+  }
+
+  deleteCheckpointsByThread(threadId: string): void {
+    this.db.prepare('DELETE FROM langgraph_checkpoint_writes WHERE thread_id = ?').run(threadId);
+    this.db.prepare('DELETE FROM langgraph_checkpoints WHERE thread_id = ?').run(threadId);
+  }
 }
 
-let singletonRepo: InvestigationRepository | null = null;
+let singletonRepo: SqliteInvestigationRepository | null = null;
 
-export function getRepository(): InvestigationRepository {
+export function getSqliteRepository(): SqliteInvestigationRepository {
   if (!singletonRepo) {
     singletonRepo = new SqliteInvestigationRepository();
   }
   return singletonRepo;
+}
+
+export function getRepository(): InvestigationRepository {
+  return getSqliteRepository();
+}
+
+export function resetRepositoryForTests(): void {
+  if (singletonRepo) {
+    singletonRepo.close();
+    singletonRepo = null;
+  }
 }
