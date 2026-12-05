@@ -8,7 +8,9 @@ export type ExecutionState =
   | 'RATE_LIMITED'
   | 'CACHED'
   | 'AWAITING_APPROVAL'
-  | 'SKIPPED';
+  | 'SKIPPED'
+  | 'PAUSED'
+  | 'CANCELLED';
 
 export type AgentRole = 'recon' | 'analyst' | 'auditor';
 

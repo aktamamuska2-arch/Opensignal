@@ -10,6 +10,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { useAuth } from './AuthContext';
 import { EpistemicLabelText } from './StatusBadge';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type {
@@ -19,6 +20,8 @@ import type {
 } from '@/lib/opensignal/types';
 
 export function KnowledgeGraphView({ bundle }: { bundle: InvestigationBundle }) {
+  const { downloadAuthenticatedFile } = useAuth();
+  const [exportingFormat, setExportingFormat] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [entityTypeFilter, setEntityTypeFilter] = useState<string>('ALL');
   const [minConfidence, setMinConfidence] = useState<number>(0);
@@ -242,30 +245,34 @@ export function KnowledgeGraphView({ bundle }: { bundle: InvestigationBundle }) 
               <span>Reset Subgraf</span>
             </button>
           )}
-          <a
-            href={`/api/investigations/${bundle.investigation.id}/export?format=graph_json`}
-            download
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-slate-800 bg-[#141D28] text-slate-300 hover:text-white"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>JSON</span>
-          </a>
-          <a
-            href={`/api/investigations/${bundle.investigation.id}/export?format=csv`}
-            download
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-slate-800 bg-[#141D28] text-slate-300 hover:text-white"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>CSV</span>
-          </a>
-          <a
-            href={`/api/investigations/${bundle.investigation.id}/export?format=graphml`}
-            download
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-slate-800 bg-[#141D28] text-slate-300 hover:text-white"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>GraphML</span>
-          </a>
+          {(
+            [
+              ['graph_json', 'JSON', 'json'],
+              ['csv', 'CSV', 'csv'],
+              ['graphml', 'GraphML', 'graphml'],
+            ] as const
+          ).map(([fmt, label, ext]) => (
+            <button
+              key={fmt}
+              type="button"
+              disabled={exportingFormat !== null}
+              onClick={async () => {
+                setExportingFormat(fmt);
+                try {
+                  await downloadAuthenticatedFile(
+                    `/api/investigations/${bundle.investigation.id}/export?format=${fmt}`,
+                    `opensignal-graph-${bundle.investigation.id}.${ext}`
+                  );
+                } finally {
+                  setExportingFormat(null);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-slate-800 bg-[#141D28] text-slate-300 hover:text-white disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{exportingFormat === fmt ? '...' : label}</span>
+            </button>
+          ))}
         </div>
       </div>
 

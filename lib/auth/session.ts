@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { NextRequest, NextResponse } from 'next/server';
 import { getRepository } from '@/lib/db/sqlite';
 import type { InvestigationRecord } from '@/lib/opensignal/types';
@@ -18,7 +20,7 @@ export interface AuthStatusInfo {
 }
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-let runtimeEphemeralSessionSecret: string | null = null;
+const GLOBAL_SECRET_KEY = '__opensignal_ephemeral_session_secret__';
 
 function getSessionSigningSecret(): string {
   const envSecret = process.env.OPENSIGNAL_SESSION_SECRET?.trim();
@@ -27,10 +29,47 @@ function getSessionSigningSecret(): string {
   if (envAccess) {
     return crypto.createHash('sha256').update(`os-session:${envAccess}`).digest('hex');
   }
-  if (!runtimeEphemeralSessionSecret) {
-    runtimeEphemeralSessionSecret = crypto.randomBytes(32).toString('hex');
+
+  const g = globalThis as Record<string, unknown>;
+  if (typeof g[GLOBAL_SECRET_KEY] === 'string' && (g[GLOBAL_SECRET_KEY] as string).length >= 32) {
+    return g[GLOBAL_SECRET_KEY] as string;
   }
-  return runtimeEphemeralSessionSecret;
+  if (
+    process.env.__OPENSIGNAL_RUNTIME_SECRET &&
+    process.env.__OPENSIGNAL_RUNTIME_SECRET.length >= 32
+  ) {
+    g[GLOBAL_SECRET_KEY] = process.env.__OPENSIGNAL_RUNTIME_SECRET;
+    return process.env.__OPENSIGNAL_RUNTIME_SECRET;
+  }
+
+  const dbPath = process.env.OPENSIGNAL_DB_PATH?.trim() || '.data/opensignal.sqlite';
+  if (dbPath !== ':memory:' && process.env.NODE_ENV !== 'test') {
+    try {
+      const dir = path.dirname(path.resolve(process.cwd(), dbPath));
+      const secretFile = path.join(dir, '.opensignal-session-secret');
+      if (fs.existsSync(secretFile)) {
+        const stored = fs.readFileSync(secretFile, 'utf8').trim();
+        if (stored.length >= 32) {
+          g[GLOBAL_SECRET_KEY] = stored;
+          process.env.__OPENSIGNAL_RUNTIME_SECRET = stored;
+          return stored;
+        }
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const generated = crypto.randomBytes(32).toString('hex');
+      fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+      g[GLOBAL_SECRET_KEY] = generated;
+      process.env.__OPENSIGNAL_RUNTIME_SECRET = generated;
+      return generated;
+    } catch {
+      // Fallback to process-wide memory below
+    }
+  }
+
+  const generated = crypto.randomBytes(32).toString('hex');
+  g[GLOBAL_SECRET_KEY] = generated;
+  process.env.__OPENSIGNAL_RUNTIME_SECRET = generated;
+  return generated;
 }
 
 export function hashPasscode(passcode: string, salt?: string): { salt: string; hash: string } {
@@ -131,7 +170,7 @@ export function getAuthMode(): AuthStatusInfo['mode'] {
 export function getAuthStatus(req?: NextRequest): AuthStatusInfo {
   const mode = getAuthMode();
   const token = req ? extractBearerToken(req) : null;
-  const session = verifySessionToken(token);
+  const session = mode === 'needs_setup' ? null : verifySessionToken(token);
   return {
     mode,
     setupRequired: mode === 'needs_setup',
@@ -143,8 +182,9 @@ export function getAuthStatus(req?: NextRequest): AuthStatusInfo {
 export function requireAuth(
   req: NextRequest
 ): { ok: true; session: AuthSession } | { ok: false; response: NextResponse } {
+  const mode = getAuthMode();
   const token = extractBearerToken(req);
-  const session = verifySessionToken(token);
+  const session = mode === 'needs_setup' ? null : verifySessionToken(token);
   if (!session) {
     return {
       ok: false,
@@ -152,7 +192,7 @@ export function requireAuth(
         {
           error: 'Autentikasi diperlukan. Silakan masuk atau klaim passcode awal.',
           authRequired: true,
-          mode: getAuthMode(),
+          mode,
         },
         { status: 401 }
       ),

@@ -311,18 +311,20 @@ export async function POST(req: NextRequest) {
       workflow_edges: tpl.edges,
     };
 
-    repo.createInvestigation(inv);
-    repo.createWorkflowVersion({
-      id: versionId,
-      investigation_id: invId,
-      version_number: 1,
-      label: 'v1 (Awal)',
-      nodes: tpl.nodes,
-      edges: tpl.edges,
-      created_by: auth.session.actorId,
-      is_published: true,
-      created_at: now,
-    });
+    const created = repo.createInvestigation(inv);
+    if (repo.listWorkflowVersions(invId).length === 0) {
+      repo.createWorkflowVersion({
+        id: versionId,
+        investigation_id: invId,
+        version_number: 1,
+        label: 'v1 (Awal)',
+        nodes: tpl.nodes,
+        edges: tpl.edges,
+        created_by: auth.session.actorId,
+        is_published: true,
+        created_at: now,
+      });
+    }
 
     recordAudit({
       req,
@@ -334,7 +336,7 @@ export async function POST(req: NextRequest) {
       details: { title: inv.title },
     });
 
-    return NextResponse.json({ investigation: inv }, { status: 201 });
+    return NextResponse.json({ investigation: created }, { status: 201 });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : 'Gagal membuat investigasi.' },

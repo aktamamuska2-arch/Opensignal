@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { assertInvestigationAccess, recordAudit, requireAuth } from '@/lib/auth/session';
 import { getRepository } from '@/lib/db/sqlite';
 import {
   buildStructuredReport,
@@ -11,27 +12,39 @@ export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = requireAuth(req);
+  if (!auth.ok) return auth.response;
+
   const { id } = await context.params;
   const format = req.nextUrl.searchParams.get('format') || 'json';
   const repo = getRepository();
   const bundle = repo.getInvestigationBundle(id);
 
-  if (!bundle) {
-    return NextResponse.json({ error: 'Investigasi tidak ditemukan.' }, { status: 404 });
-  }
+  const access = assertInvestigationAccess(auth.session, bundle?.investigation);
+  if (!access.ok) return access.response;
+
+  recordAudit({
+    req,
+    actorId: auth.session.actorId,
+    action: 'EXPORT_INVESTIGATION',
+    resourceType: 'investigation',
+    resourceId: id,
+    status: 'ALLOW',
+    details: { format },
+  });
 
   const report = buildStructuredReport({
-    investigation: bundle.investigation,
-    documents: bundle.documents,
-    evidence: bundle.evidence,
-    entities: bundle.entities,
-    relationships: bundle.relationships,
-    claims: bundle.claims,
-    agentRuns: bundle.agentRuns,
+    investigation: bundle!.investigation,
+    documents: bundle!.documents,
+    evidence: bundle!.evidence,
+    entities: bundle!.entities,
+    relationships: bundle!.relationships,
+    claims: bundle!.claims,
+    agentRuns: bundle!.agentRuns,
   });
 
   if (format === 'markdown') {
-    const md = reportToMarkdown(report, bundle.investigation.title);
+    const md = reportToMarkdown(report, bundle!.investigation.title);
     return new NextResponse(md, {
       headers: {
         'Content-Type': 'text/markdown; charset=utf-8',
@@ -41,7 +54,7 @@ export async function GET(
   }
 
   if (format === 'graphml') {
-    const xml = graphToGraphML(bundle.entities, bundle.relationships);
+    const xml = graphToGraphML(bundle!.entities, bundle!.relationships);
     return new NextResponse(xml, {
       headers: {
         'Content-Type': 'application/xml; charset=utf-8',
@@ -51,7 +64,7 @@ export async function GET(
   }
 
   if (format === 'csv') {
-    const csv = graphToCsv(bundle.entities, bundle.relationships);
+    const csv = graphToCsv(bundle!.entities, bundle!.relationships);
     return new NextResponse(csv, {
       headers: {
         'Content-Type': 'text/csv; charset=utf-8',
@@ -63,8 +76,8 @@ export async function GET(
   if (format === 'graph_json') {
     return NextResponse.json({
       investigation_id: id,
-      entities: bundle.entities,
-      relationships: bundle.relationships,
+      entities: bundle!.entities,
+      relationships: bundle!.relationships,
     });
   }
 

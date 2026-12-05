@@ -14,6 +14,8 @@ export const ExecutionStateSchema = z.enum([
   'CACHED',
   'AWAITING_APPROVAL',
   'SKIPPED',
+  'PAUSED',
+  'CANCELLED',
 ]);
 
 export const AutonomyModeSchema = z.enum(['SUPERVISED', 'SEMI_AUTONOMOUS', 'AUTONOMOUS']);

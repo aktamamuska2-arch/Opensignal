@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Bot,
@@ -9,11 +9,14 @@ import {
   FileCheck2,
   FileText,
   History,
+  LogOut,
   Network,
   PlugZap,
   Settings,
+  UserCheck,
   Workflow,
 } from 'lucide-react';
+import { AuthGate, AuthProvider, useAuth } from './AuthContext';
 import { WorkflowWorkspace } from './WorkflowWorkspace';
 import { KnowledgeGraphView } from './KnowledgeGraphView';
 import {
@@ -47,67 +50,140 @@ export type WorkspacePageId =
 
 export function OpenSignalShell({
   initialPage = 'overview',
-  initialInvestigations,
-  initialBundle,
-  initialAnalytics,
   initialConnectors,
-  initialAgents,
-  initialGlobalSettings,
 }: {
   initialPage?: WorkspacePageId;
-  initialInvestigations: InvestigationRecord[];
-  initialBundle: InvestigationBundle;
-  initialAnalytics: DeterministicAnalyticsSummary;
   initialConnectors: ConnectorDefinition[];
-  initialAgents: AgentConfigStatus[];
-  initialGlobalSettings: { sharedKeyFallbackEnabled: boolean; maxOrchestratorRounds: number };
 }) {
+  return (
+    <AuthProvider>
+      <AuthGate>
+        <AuthenticatedWorkstation
+          initialPage={initialPage}
+          initialConnectors={initialConnectors}
+        />
+      </AuthGate>
+    </AuthProvider>
+  );
+}
+
+function AuthenticatedWorkstation({
+  initialPage,
+  initialConnectors,
+}: {
+  initialPage: WorkspacePageId;
+  initialConnectors: ConnectorDefinition[];
+}) {
+  const { authFetch, actorId, logout } = useAuth();
   const [activePage, setActivePage] = useState<WorkspacePageId>(initialPage);
-  const [investigations, setInvestigations] =
-    useState<InvestigationRecord[]>(initialInvestigations);
-  const [bundle, setBundle] = useState<InvestigationBundle>(initialBundle);
-  const [analytics, setAnalytics] =
-    useState<DeterministicAnalyticsSummary>(initialAnalytics);
-  const [agents, setAgents] = useState<AgentConfigStatus[]>(initialAgents);
-  const [globalSettings, setGlobalSettings] = useState(initialGlobalSettings);
-  const [loadingBundle, setLoadingBundle] = useState(false);
+  const [investigations, setInvestigations] = useState<InvestigationRecord[]>([]);
+  const [bundle, setBundle] = useState<InvestigationBundle | null>(null);
+  const [analytics, setAnalytics] = useState<DeterministicAnalyticsSummary | null>(null);
+  const [agents, setAgents] = useState<AgentConfigStatus[]>([]);
+  const [globalSettings, setGlobalSettings] = useState<{
+    sharedKeyFallbackEnabled: boolean;
+    maxOrchestratorRounds: number;
+  }>({ sharedKeyFallbackEnabled: true, maxOrchestratorRounds: 3 });
+  const [loadingBundle, setLoadingBundle] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const loadInvestigation = useCallback(async (id: string) => {
-    setLoadingBundle(true);
-    try {
-      const [listRes, detailRes] = await Promise.all([
-        fetch('/api/investigations'),
-        fetch(`/api/investigations/${id}`),
-      ]);
-      if (listRes.ok) {
-        const listData = await listRes.json();
-        if (Array.isArray(listData.investigations)) {
-          setInvestigations(listData.investigations);
+  const loadInvestigation = useCallback(
+    async (id: string) => {
+      setLoadingBundle(true);
+      setLoadError(null);
+      try {
+        const [listRes, detailRes] = await Promise.all([
+          authFetch('/api/investigations'),
+          authFetch(`/api/investigations/${id}`),
+        ]);
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          if (Array.isArray(listData.investigations)) {
+            setInvestigations(listData.investigations);
+          }
         }
+        if (detailRes.ok) {
+          const data = await detailRes.json();
+          const { analytics: nextAnalytics, ...restBundle } = data;
+          setBundle(restBundle);
+          if (nextAnalytics) setAnalytics(nextAnalytics);
+        } else {
+          const err = await detailRes.json().catch(() => ({}));
+          setLoadError(err.error || 'Gagal memuat detail investigasi.');
+        }
+      } finally {
+        setLoadingBundle(false);
       }
-      if (detailRes.ok) {
-        const data = await detailRes.json();
-        const { analytics: nextAnalytics, ...restBundle } = data;
-        setBundle(restBundle);
-        if (nextAnalytics) setAnalytics(nextAnalytics);
-      }
-    } finally {
-      setLoadingBundle(false);
-    }
-  }, []);
-
-  const refreshActiveBundle = useCallback(async () => {
-    await loadInvestigation(bundle.investigation.id);
-  }, [bundle.investigation.id, loadInvestigation]);
+    },
+    [authFetch]
+  );
 
   const reloadSettings = useCallback(async () => {
-    const res = await fetch('/api/agents/config');
+    const res = await authFetch('/api/agents/config');
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data.agents)) setAgents(data.agents);
       if (data.globalSettings) setGlobalSettings(data.globalSettings);
     }
-  }, []);
+  }, [authFetch]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      setLoadingBundle(true);
+      setLoadError(null);
+      try {
+        const [listRes, cfgRes] = await Promise.all([
+          authFetch('/api/investigations'),
+          authFetch('/api/agents/config'),
+        ]);
+        if (!active) return;
+
+        if (cfgRes.ok) {
+          const cfgData = await cfgRes.json();
+          if (Array.isArray(cfgData.agents)) setAgents(cfgData.agents);
+          if (cfgData.globalSettings) setGlobalSettings(cfgData.globalSettings);
+        }
+
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          const list: InvestigationRecord[] = Array.isArray(listData.investigations)
+            ? listData.investigations
+            : [];
+          setInvestigations(list);
+          if (list[0]) {
+            const detailRes = await authFetch(`/api/investigations/${list[0].id}`);
+            if (!active) return;
+            if (detailRes.ok) {
+              const detailData = await detailRes.json();
+              const { analytics: nextAnalytics, ...restBundle } = detailData;
+              setBundle(restBundle);
+              if (nextAnalytics) setAnalytics(nextAnalytics);
+            }
+          }
+        } else {
+          const err = await listRes.json().catch(() => ({}));
+          setLoadError(err.error || 'Gagal memuat daftar investigasi.');
+        }
+      } catch (err) {
+        if (active) {
+          setLoadError(err instanceof Error ? err.message : 'Gagal memuat ruang kerja.');
+        }
+      } finally {
+        if (active) setLoadingBundle(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [authFetch]);
+
+  const activeInvestigationId = bundle?.investigation.id;
+  const refreshActiveBundle = useCallback(async () => {
+    if (!activeInvestigationId) return;
+    await loadInvestigation(activeInvestigationId);
+  }, [activeInvestigationId, loadInvestigation]);
 
   const handleCreateInvestigation = async (payload: {
     title: string;
@@ -116,7 +192,7 @@ export function OpenSignalShell({
     template: 'domain_infra' | 'news_narrative' | 'software_cve' | 'blank';
     initialTarget: string;
   }) => {
-    const res = await fetch('/api/investigations', {
+    const res = await authFetch('/api/investigations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -131,13 +207,13 @@ export function OpenSignalShell({
   };
 
   const handleDeleteInvestigation = async (id: string) => {
-    const res = await fetch(`/api/investigations/${id}`, { method: 'DELETE' });
+    const res = await authFetch(`/api/investigations/${id}`, { method: 'DELETE' });
     if (!res.ok) return;
-    const listRes = await fetch('/api/investigations');
+    const listRes = await authFetch('/api/investigations');
     const listData = await listRes.json();
     const list: InvestigationRecord[] = listData.investigations || [];
     setInvestigations(list);
-    if (bundle.investigation.id === id && list[0]) {
+    if (bundle?.investigation.id === id && list[0]) {
       await loadInvestigation(list[0].id);
     }
   };
@@ -157,10 +233,31 @@ export function OpenSignalShell({
 
   const connectedAgentsCount = agents.filter((a) => a.configured).length;
 
+  if (!bundle || !analytics) {
+    return (
+      <div className="h-screen w-screen flex flex-col items-center justify-center bg-[#090D12] text-slate-200 gap-3 p-4">
+        <div className="text-sm font-semibold text-cyan-300 font-mono">
+          {loadingBundle
+            ? 'Memuat ruang kerja investigasi OpenSignal...'
+            : loadError || 'Belum ada investigasi aktif.'}
+        </div>
+        {loadError && (
+          <button
+            type="button"
+            onClick={() => logout()}
+            className="px-3 py-1.5 rounded border border-slate-700 bg-[#141D28] text-xs text-slate-300 hover:text-white"
+          >
+            Keluar Sesi
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#090D12] text-slate-100 overflow-hidden">
       {/* Top Workstation Header */}
-      <header className="h-12 px-4 border-b border-slate-800 bg-[#0D131C] flex items-center justify-between gap-6 shrink-0 no-print">
+      <header className="h-12 px-4 border-b border-slate-800 bg-[#0D131C] flex items-center justify-between gap-4 shrink-0 no-print">
         <div className="flex items-center gap-6 min-w-0">
           <button
             type="button"
@@ -203,12 +300,30 @@ export function OpenSignalShell({
               Groq API: {connectedAgentsCount}/3 Terpasang
             </span>
           </button>
+
+          {actorId && (
+            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-1 rounded border border-slate-800 bg-[#141D28] text-[11px] font-mono text-slate-300">
+              <UserCheck className="w-3 h-3 text-cyan-400" />
+              <span>{actorId}</span>
+            </span>
+          )}
+
           <button
             type="button"
             onClick={() => setActivePage('workspace')}
             className="px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white whitespace-nowrap shrink-0"
           >
             Ruang Kerja
+          </button>
+
+          <button
+            type="button"
+            onClick={() => logout()}
+            title="Keluar sesi autentikasi"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] hover:bg-slate-800 text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Keluar</span>
           </button>
         </div>
       </header>

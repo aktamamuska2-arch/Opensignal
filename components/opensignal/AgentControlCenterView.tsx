@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import { Bot, Pause, Play, Search, ShieldCheck, Square } from 'lucide-react';
+import { useAuth } from './AuthContext';
 import { ExecutionStateIndicator } from './StatusBadge';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type { AgentConfigStatus, AgentRole } from '@/lib/opensignal/types';
@@ -17,6 +18,7 @@ export function AgentControlCenterView({
   onRefreshBundle: () => Promise<void>;
   onNavigateSettings: () => void;
 }) {
+  const { authFetch } = useAuth();
   const [targetQuery, setTargetQuery] = useState(bundle.investigation.objective);
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
@@ -58,11 +60,15 @@ export function AgentControlCenterView({
     setPaused(false);
     setLiveStatusMsg('Memulai orkestrasi multi-agen 7 fase...');
     try {
-      const res = await fetch(`/api/investigations/${bundle.investigation.id}/run`, {
+      const res = await authFetch(`/api/investigations/${bundle.investigation.id}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode: 'orchestrator', targetQuery }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Gagal memulai orkestrasi (${res.status}).`);
+      }
       if (!res.body) throw new Error('Stream orkestrasi tidak tersedia.');
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -99,7 +105,7 @@ export function AgentControlCenterView({
   };
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel') => {
-    await fetch(`/api/investigations/${bundle.investigation.id}/control`, {
+    await authFetch(`/api/investigations/${bundle.investigation.id}/control`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action }),

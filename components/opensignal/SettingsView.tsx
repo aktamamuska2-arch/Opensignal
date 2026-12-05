@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, KeyRound, RefreshCw, Save, ShieldAlert } from 'lucide-react';
+import { useAuth } from './AuthContext';
 import type { AgentConfigStatus, AgentRole, GroqModelInfo } from '@/lib/opensignal/types';
 
 export function SettingsView({
@@ -13,6 +14,7 @@ export function SettingsView({
   globalSettings: { sharedKeyFallbackEnabled: boolean; maxOrchestratorRounds: number };
   onReloadSettings: () => Promise<void>;
 }) {
+  const { authFetch } = useAuth();
   const [models, setModels] = useState<GroqModelInfo[]>([]);
   const [modelSource, setModelSource] = useState<'live_groq_api' | 'catalog_fallback'>('catalog_fallback');
   const [modelNote, setModelNote] = useState<string | null>(null);
@@ -45,7 +47,7 @@ export function SettingsView({
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
 
   const loadModels = async () => {
-    const res = await fetch('/api/agents/models');
+    const res = await authFetch('/api/agents/models');
     const data = await res.json();
     if (Array.isArray(data.models)) setModels(data.models);
     setModelSource(data.source || 'catalog_fallback');
@@ -54,7 +56,7 @@ export function SettingsView({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/agents/models')
+    authFetch('/api/agents/models')
       .then((res) => res.json())
       .then((data) => {
         if (!active) return;
@@ -66,7 +68,7 @@ export function SettingsView({
     return () => {
       active = false;
     };
-  }, []);
+  }, [authFetch]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -85,7 +87,7 @@ export function SettingsView({
           maxOrchestratorRounds: maxRounds,
         },
       };
-      const res = await fetch('/api/agents/config', {
+      const res = await authFetch('/api/agents/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -104,7 +106,7 @@ export function SettingsView({
   const handleTestAgent = async (role: AgentRole) => {
     setTestingRole(role);
     try {
-      const res = await fetch('/api/agents/test', {
+      const res = await authFetch('/api/agents/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

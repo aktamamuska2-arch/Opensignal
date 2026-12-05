@@ -64,10 +64,10 @@ function parseIpv6ToBigInt(rawIp: string): bigint | null {
   const groups = [...left, ...Array(missing).fill('0'), ...right];
   if (groups.length !== 8) return null;
 
-  let value = 0n;
+  let value = BigInt(0);
   for (const g of groups) {
     if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    value = (value << 16n) | BigInt(parseInt(g, 16));
+    value = (value << BigInt(16)) | BigInt(parseInt(g, 16));
   }
   return value;
 }
@@ -87,35 +87,35 @@ export function isPrivateOrLocalIp(ip: string): boolean {
     if (v6 === null) return true;
 
     // ::/128 unspecified or ::1/128 loopback
-    if (v6 === 0n || v6 === 1n) return true;
+    if (v6 === BigInt(0) || v6 === BigInt(1)) return true;
 
     // ::ffff:0:0/96 IPv4-mapped IPv6
-    if ((v6 >> 32n) === 0xffffn) {
-      const v4 = Number(v6 & 0xffffffffn);
+    if ((v6 >> BigInt(32)) === BigInt(0xffff)) {
+      const v4 = Number(v6 & BigInt(0xffffffff));
       return isPrivateIpv4Uint32(v4);
     }
 
     // 64:ff9b::/96 (NAT64) & 64:ff9b:1::/48
-    if ((v6 >> 32n) === 0x0064ff9b0000000000000000n) {
-      const v4 = Number(v6 & 0xffffffffn);
+    if ((v6 >> BigInt(32)) === BigInt('0x0064ff9b0000000000000000')) {
+      const v4 = Number(v6 & BigInt(0xffffffff));
       return isPrivateIpv4Uint32(v4);
     }
-    if ((v6 >> 80n) === 0x0064ff9b0001n) return true;
+    if ((v6 >> BigInt(80)) === BigInt('0x0064ff9b0001')) return true;
 
     // fc00::/7 Unique Local Address (fc00..fdff)
-    if ((v6 >> 121n) === (0xfcn >> 1n)) return true;
+    if ((v6 >> BigInt(121)) === (BigInt(0xfc) >> BigInt(1))) return true;
 
     // fe80::/10 Link-Local
-    if ((v6 >> 118n) === (0xfe80n >> 6n)) return true;
+    if ((v6 >> BigInt(118)) === (BigInt(0xfe80) >> BigInt(6))) return true;
 
     // ff00::/8 Multicast
-    if ((v6 >> 120n) === 0xffn) return true;
+    if ((v6 >> BigInt(120)) === BigInt(0xff)) return true;
 
     // 100::/64 Discard-Only
-    if ((v6 >> 64n) === 0x0100000000000000n) return true;
+    if ((v6 >> BigInt(64)) === BigInt('0x0100000000000000')) return true;
 
     // 2001:db8::/32 Documentation
-    if ((v6 >> 96n) === 0x20010db8n) return true;
+    if ((v6 >> BigInt(96)) === BigInt(0x20010db8)) return true;
 
     return false;
   }

@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from 'react';
 import { Activity, ExternalLink, Play, Shield } from 'lucide-react';
+import { useAuth } from './AuthContext';
 import type { ConnectorAuthClass, ConnectorDefinition } from '@/lib/opensignal/types';
 
 export function ConnectorManagerView({
@@ -13,6 +14,7 @@ export function ConnectorManagerView({
   activeInvestigationId: string;
   onRefreshBundle: () => Promise<void>;
 }) {
+  const { authFetch } = useAuth();
   const [authFilter, setAuthFilter] = useState<'ALL' | ConnectorAuthClass>('ALL');
   const [healthMap, setHealthMap] = useState<
     Record<string, { ok: boolean; status: string; message: string; latencyMs: number }>
@@ -29,7 +31,7 @@ export function ConnectorManagerView({
   const handleTest = async (connectorId: string) => {
     setTestingId(connectorId);
     try {
-      const res = await fetch('/api/connectors', {
+      const res = await authFetch('/api/connectors', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'test', connectorId }),
@@ -60,7 +62,7 @@ export function ConnectorManagerView({
                   }
                 : { target: quickExecTarget, domain: quickExecTarget, url: quickExecTarget };
 
-      const res = await fetch('/api/connectors', {
+      const res = await authFetch('/api/connectors', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

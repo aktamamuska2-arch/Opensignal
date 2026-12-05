@@ -3,15 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -p 3000 -H 0.0.0.0",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
+    "test": "tsx --test lib/opensignal/*.test.ts",
     "clean": "next clean"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
     "@hookform/resolvers": "^5.2.1",
+    "@langchain/core": "^1.5.2",
+    "@langchain/langgraph": "^1.7.7",
+    "@langchain/langgraph-checkpoint": "^1.2.3",
+    "@types/pg": "^8.23.1",
     "@xyflow/react": "^13.0.3",
     "autoprefixer": "^10.4.21",
     "class-variance-authority": "^0.7.1",

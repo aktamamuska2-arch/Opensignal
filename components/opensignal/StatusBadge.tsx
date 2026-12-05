@@ -34,6 +34,12 @@ export function ExecutionStateIndicator({
     },
     RATE_LIMITED: { label: 'Batas Laju', color: 'text-amber-400', Icon: AlertTriangle },
     CACHED: { label: 'Cache', color: 'text-cyan-300', Icon: Database },
+    AWAITING_APPROVAL: {
+      label: 'Menunggu Persetujuan',
+      color: 'text-amber-300',
+      Icon: PauseCircle,
+    },
+    SKIPPED: { label: 'Dilewati', color: 'text-slate-500', Icon: Clock },
     PAUSED: { label: 'Dijeda', color: 'text-amber-400', Icon: PauseCircle },
     CANCELLED: { label: 'Dibatalkan', color: 'text-slate-400', Icon: XCircle },
   };
