@@ -1,0 +1,439 @@
+'use client';
+
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Bot,
+  Database,
+  FileText,
+  History,
+  Network,
+  PlugZap,
+  Plus,
+  Search,
+  Settings,
+  ShieldCheck,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { getEntityMeta } from '@/lib/opensignal/labels';
+import type { InvestigationBundle } from '@/lib/db/types';
+import type { WorkspacePageId } from './OpenSignalShell';
+
+export interface CommandPaletteProps {
+  open: boolean;
+  onClose: () => void;
+  bundle: InvestigationBundle;
+  onNavigate: (page: WorkspacePageId) => void;
+  onFocusEntity: (entityId: string) => void;
+  onFocusClaim: (claimId: string) => void;
+  onOpenNewInvestigation: () => void;
+}
+
+export function CommandPaletteModal({
+  open,
+  onClose,
+  bundle,
+  onNavigate,
+  onFocusEntity,
+  onFocusClaim,
+  onOpenNewInvestigation,
+}: CommandPaletteProps) {
+  const [query, setQuery] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const timer = setTimeout(() => inputRef.current?.focus(), 20);
+    return () => clearTimeout(timer);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const navTargets: Array<{ id: WorkspacePageId; label: string; group: string; Icon: typeof Network }> =
+    useMemo(
+      () => [
+        { id: 'workspace', label: 'Ruang Kerja Graf', group: 'Investigasi', Icon: Network },
+        { id: 'workflow', label: 'Alur Kerja', group: 'Investigasi', Icon: Workflow },
+        { id: 'evidence', label: 'Bukti & Klaim', group: 'Investigasi', Icon: Database },
+        { id: 'analytics', label: 'Analitik', group: 'Investigasi', Icon: BarChart3 },
+        { id: 'reports', label: 'Laporan', group: 'Investigasi', Icon: FileText },
+        { id: 'connectors', label: 'Sumber Data', group: 'Sistem', Icon: PlugZap },
+        { id: 'agents', label: '3 Agen Groq', group: 'Sistem', Icon: Bot },
+        { id: 'history', label: 'Riwayat', group: 'Sistem', Icon: History },
+        { id: 'settings', label: 'Pengaturan', group: 'Sistem', Icon: Settings },
+      ],
+      []
+    );
+
+  const q = query.trim().toLowerCase();
+
+  const matchingNav = useMemo(
+    () =>
+      navTargets.filter(
+        (n) => !q || n.label.toLowerCase().includes(q) || n.group.toLowerCase().includes(q)
+      ),
+    [navTargets, q]
+  );
+
+  const matchingEntities = useMemo(() => {
+    const list = bundle.entities.filter((e) => {
+      if (!q) return true;
+      return (
+        e.display_name.toLowerCase().includes(q) ||
+        e.canonical_value.toLowerCase().includes(q) ||
+        getEntityMeta(e.entity_type).label.toLowerCase().includes(q)
+      );
+    });
+    return list.slice(0, q ? 12 : 6);
+  }, [bundle.entities, q]);
+
+  const matchingClaims = useMemo(() => {
+    const list = bundle.claims.filter((c) => {
+      if (!q) return true;
+      return c.assertion.toLowerCase().includes(q) || c.id.toLowerCase().includes(q);
+    });
+    return list.slice(0, q ? 8 : 3);
+  }, [bundle.claims, q]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 flex items-start justify-center pt-[12vh] p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Palet Perintah OpenSignal"
+    >
+      <div
+        className="w-full max-w-xl bg-[#0E141C] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-slate-800">
+          <Search className="w-4 h-4 text-cyan-400 shrink-0" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Cari entitas, klaim, atau pindah halaman..."
+            className="flex-1 bg-transparent text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup pencarian cepat"
+            className="p-1 text-slate-400 hover:text-slate-100 rounded"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="max-h-[60vh] overflow-y-auto p-2 space-y-3">
+          {/* Quick Actions */}
+          <div>
+            <div className="px-2.5 py-1 text-[11px] font-medium text-slate-500">Aksi Cepat</div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenNewInvestigation();
+              }}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#15202E] text-left"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Plus className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Buat Investigasi Baru</span>
+              </span>
+              <span className="text-[11px] text-slate-500">Modal</span>
+            </button>
+          </div>
+
+          {/* Entities */}
+          {matchingEntities.length > 0 && (
+            <div>
+              <div className="px-2.5 py-1 text-[11px] font-medium text-slate-500">
+                Entitas di Graf ({bundle.entities.length})
+              </div>
+              <div className="space-y-0.5">
+                {matchingEntities.map((ent) => {
+                  const meta = getEntityMeta(ent.entity_type);
+                  return (
+                    <button
+                      key={ent.id}
+                      type="button"
+                      onClick={() => {
+                        onFocusEntity(ent.id);
+                        onClose();
+                      }}
+                      className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#15202E] text-left"
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: meta.hex }}
+                        />
+                        <span className="truncate">{ent.display_name}</span>
+                      </span>
+                      <span className="text-[11px] text-slate-400 shrink-0">{meta.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Claims */}
+          {matchingClaims.length > 0 && (
+            <div>
+              <div className="px-2.5 py-1 text-[11px] font-medium text-slate-500">
+                Klaim Audit ({bundle.claims.length})
+              </div>
+              <div className="space-y-0.5">
+                {matchingClaims.map((claim) => (
+                  <button
+                    key={claim.id}
+                    type="button"
+                    onClick={() => {
+                      onFocusClaim(claim.id);
+                      onClose();
+                    }}
+                    className="w-full flex items-center justify-between gap-3 px-3 py-2 rounded-lg text-xs text-slate-200 hover:bg-[#15202E] text-left"
+                  >
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="truncate">{claim.assertion}</span>
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                      {Math.round(claim.confidence * 100)}%
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Views */}
+          {matchingNav.length > 0 && (
+            <div>
+              <div className="px-2.5 py-1 text-[11px] font-medium text-slate-500">Halaman</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-0.5">
+                {matchingNav.map((item) => {
+                  const Icon = item.Icon;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        onNavigate(item.id);
+                        onClose();
+                      }}
+                      className="flex items-center justify-between px-3 py-2 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-[#15202E] text-left"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Icon className="w-3.5 h-3.5 text-slate-400" />
+                        <span>{item.label}</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500">{item.group}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function NewInvestigationModal({
+  open,
+  onClose,
+  onCreateInvestigation,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onCreateInvestigation: (payload: {
+    title: string;
+    objective: string;
+    scope: string[];
+    template: 'domain_infra' | 'news_narrative' | 'software_cve' | 'blank';
+    initialTarget: string;
+  }) => Promise<void>;
+}) {
+  const [title, setTitle] = useState('');
+  const [objective, setObjective] = useState('');
+  const [target, setTarget] = useState('');
+  const [template, setTemplate] = useState<
+    'domain_infra' | 'news_narrative' | 'software_cve' | 'blank'
+  >('domain_infra');
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!title.trim() || !objective.trim()) {
+      setFormError('Judul dan objektif investigasi wajib diisi.');
+      return;
+    }
+    setFormError(null);
+    setSubmitting(true);
+    try {
+      await onCreateInvestigation({
+        title: title.trim(),
+        objective: objective.trim(),
+        scope:
+          template === 'domain_infra'
+            ? ['DNS', 'RDAP', 'Arsip Wayback']
+            : template === 'news_narrative'
+              ? ['Berita GDELT', 'Narasi Media']
+              : template === 'software_cve'
+                ? ['Registri Paket', 'CVE OSV']
+                : ['Umum'],
+        template,
+        initialTarget: target.trim() || 'example.org',
+      });
+      setTitle('');
+      setObjective('');
+      setTarget('');
+      onClose();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Gagal membuat investigasi.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Buat Investigasi Baru"
+    >
+      <form
+        onSubmit={handleSubmit}
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-lg bg-[#0E141C] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden"
+      >
+        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-100">Buat Investigasi Baru</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Tutup modal"
+            className="p-1 text-slate-400 hover:text-slate-100 rounded"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {formError && (
+            <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded-lg px-3 py-2">
+              {formError}
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label htmlFor="modal-inv-title" className="block text-xs font-medium text-slate-300">
+              Judul investigasi
+            </label>
+            <input
+              id="modal-inv-title"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Mis. Audit Infrastruktur Domain cloudflare.com"
+              className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="modal-inv-obj" className="block text-xs font-medium text-slate-300">
+              Objektif riset
+            </label>
+            <textarea
+              id="modal-inv-obj"
+              rows={3}
+              value={objective}
+              onChange={(e) => setObjective(e.target.value)}
+              placeholder="Jelaskan target publik, pertanyaan riset, dan cakupan sumber..."
+              className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label htmlFor="modal-inv-tpl" className="block text-xs font-medium text-slate-300">
+                Templat alur kerja
+              </label>
+              <select
+                id="modal-inv-tpl"
+                value={template}
+                onChange={(e) =>
+                  setTemplate(
+                    e.target.value as
+                      | 'domain_infra'
+                      | 'news_narrative'
+                      | 'software_cve'
+                      | 'blank'
+                  )
+                }
+                className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+              >
+                <option value="domain_infra">Infrastruktur Domain &amp; Arsip</option>
+                <option value="news_narrative">Berita &amp; Narasi (GDELT)</option>
+                <option value="software_cve">Paket &amp; Kerentanan (OSV)</option>
+                <option value="blank">Kanvas Kosong</option>
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="modal-inv-target" className="block text-xs font-medium text-slate-300">
+                Target awal
+              </label>
+              <input
+                id="modal-inv-target"
+                value={target}
+                onChange={(e) => setTarget(e.target.value)}
+                placeholder="example.org / lodash"
+                className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-end gap-2 bg-[#0B1017]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-300 hover:text-white"
+          >
+            Batal
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{submitting ? 'Membuat...' : 'Buat Investigasi'}</span>
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

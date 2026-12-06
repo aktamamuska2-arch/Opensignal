@@ -9,6 +9,7 @@ import {
   ReactFlowProvider,
   type Edge,
   type Node,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import {
   Check,
@@ -24,6 +25,7 @@ import {
 import { useAuth } from './AuthContext';
 import { OsintCustomNode } from './OsintCustomNode';
 import { ExecutionStateIndicator } from './StatusBadge';
+import { AGENT_IDENTITIES, formatTimestamp } from '@/lib/opensignal/labels';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type {
   ApprovalDecision,
@@ -45,6 +47,13 @@ interface LiveInvestigationCanvasProps {
 }
 
 const nodeTypes = { osintNode: OsintCustomNode };
+
+const PROPOSAL_STATUS_LABELS: Record<string, string> = {
+  PENDING: 'Menunggu persetujuan',
+  APPROVED_RUN_ONLY: 'Disetujui untuk run ini',
+  PROMOTED_TO_WORKFLOW: 'Dipromosikan ke alur',
+  REJECTED: 'Ditolak',
+};
 
 function LiveInvestigationCanvasInner({
   bundle,
@@ -82,8 +91,27 @@ function LiveInvestigationCanvasInner({
   );
 
   const lastSeqRef = useRef<number>(0);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const rfInstanceRef = useRef<ReactFlowInstance<Node<WorkflowNodeData>, Edge> | null>(null);
+  const initialFitDoneRef = useRef(false);
 
-  // Choose default run if none selected
+  useEffect(() => {
+    const el = canvasWrapRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 200 || rect.height < 200) return;
+      if (!initialFitDoneRef.current && rfInstanceRef.current) {
+        initialFitDoneRef.current = true;
+        requestAnimationFrame(() => {
+          rfInstanceRef.current?.fitView({ padding: 0.16, maxZoom: 1.02 });
+        });
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const effectiveRunId = activeRunId || runs[0]?.id || null;
 
   const fetchRunSnapshot = useCallback(
@@ -140,7 +168,6 @@ function LiveInvestigationCanvasInner({
     activeRun?.status === 'FAILED' ||
     activeRun?.status === 'CANCELLED';
 
-  // Authenticated SSE stream with Last-Event-ID reconnect
   useEffect(() => {
     if (!effectiveRunId || isTerminalRun) return;
 
@@ -286,14 +313,14 @@ function LiveInvestigationCanvasInner({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || 'Gagal memulai eksekusi LangGraph.');
+        throw new Error(data.error || 'Gagal memulai eksekusi.');
       }
       const nextRunId = data.runId || data.run?.id;
       if (nextRunId) {
         onSelectRunId(nextRunId);
         setActiveRun(data.run || null);
       }
-      setNotice({ kind: 'info', text: `Run LangGraph ${nextRunId} dimulai (${autonomyMode}).` });
+      setNotice({ kind: 'info', text: `Eksekusi ${nextRunId} dimulai.` });
       await onRefreshBundle();
     } catch (err) {
       setNotice({
@@ -333,14 +360,14 @@ function LiveInvestigationCanvasInner({
       setNotice({
         kind: data.idempotentHit ? 'info' : 'success',
         text: data.idempotentHit
-          ? 'Tugas sudah selesai (idempotent hit, tidak dijalankan ulang).'
-          : `Tugas dicoba ulang (status: ${data.task?.status}).`,
+          ? 'Tugas sudah selesai sebelumnya.'
+          : 'Tugas dijadwalkan ulang.',
       });
       await fetchRunSnapshot(effectiveRunId);
     } catch (err) {
       setNotice({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Retry gagal.',
+        text: err instanceof Error ? err.message : 'Gagal mencoba ulang.',
       });
     } finally {
       setRetryingTaskId(null);
@@ -363,8 +390,8 @@ function LiveInvestigationCanvasInner({
       setNotice({
         kind: 'success',
         text: data.promotedVersion
-          ? `Proposal dipromosikan ke blueprint ${data.promotedVersion.label}.`
-          : `Keputusan proposal (${decision}) diterapkan.`,
+          ? `Proposal dipromosikan ke versi ${data.promotedVersion.label}.`
+          : 'Keputusan proposal diterapkan.',
       });
       if (effectiveRunId) await fetchRunSnapshot(effectiveRunId);
       await onRefreshBundle();
@@ -390,13 +417,13 @@ function LiveInvestigationCanvasInner({
     );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      setNotice({ kind: 'error', text: data.error || 'Gagal melakukan fork run.' });
+      setNotice({ kind: 'error', text: data.error || 'Gagal membuat cabang eksekusi.' });
       return;
     }
     onSelectRunId(data.forkedRun.id);
     setNotice({
       kind: 'success',
-      text: `Run baru ${data.forkedRun.id} di-fork dengan ${data.copiedTasksCount} tugas tersalin.`,
+      text: `Cabang eksekusi baru ${data.forkedRun.id} dibuat.`,
     });
     await onRefreshBundle();
   };
@@ -409,14 +436,14 @@ function LiveInvestigationCanvasInner({
 
   return (
     <div className="flex flex-col h-full bg-[#090D12]">
-      {/* Live Runtime Control Bar */}
+      {/* Compact Single-Row Live Runtime Control Bar */}
       <div className="px-3 py-2 border-b border-slate-800 bg-[#0E141C] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
           <select
             aria-label="Pilih Versi Blueprint"
             value={selectedVersionId}
             onChange={(e) => setSelectedVersionId(e.target.value)}
-            className="bg-[#141D28] border border-slate-800 rounded px-2 py-1 text-xs font-mono text-slate-100"
+            className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100"
           >
             {versions.map((v) => (
               <option key={v.id} value={v.id}>
@@ -429,15 +456,15 @@ function LiveInvestigationCanvasInner({
             aria-label="Mode Otonomi Agen"
             value={autonomyMode}
             onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
-            className="bg-[#141D28] border border-slate-800 rounded px-2 py-1 text-xs font-mono text-cyan-300"
+            className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-200"
           >
-            <option value="SUPERVISED">SUPERVISED (Semua perlu persetujuan)</option>
-            <option value="SEMI_AUTONOMOUS">SEMI_AUTONOMOUS (Tier-1 otomatis)</option>
-            <option value="AUTONOMOUS">AUTONOMOUS (Cabang aman otomatis)</option>
+            <option value="SUPERVISED">Terawasi · semua butuh persetujuan</option>
+            <option value="SEMI_AUTONOMOUS">Semi-otonom · sumber aman otomatis</option>
+            <option value="AUTONOMOUS">Otonom · perluasan otomatis</option>
           </select>
 
-          <div className="flex items-center gap-1.5 text-[11px] font-mono text-slate-400 bg-[#141D28] border border-slate-800 rounded px-2 py-1">
-            <span>Putaran:</span>
+          <div className="hidden xl:flex items-center gap-2 text-xs text-slate-400 bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1">
+            <span>Putaran</span>
             <input
               aria-label="Maks Putaran"
               type="number"
@@ -447,9 +474,9 @@ function LiveInvestigationCanvasInner({
               onChange={(e) =>
                 setGuardrails((g) => ({ ...g, maxRounds: Number(e.target.value) || 2 }))
               }
-              className="w-10 bg-transparent text-slate-100 text-center focus:outline-none"
+              className="w-8 bg-transparent text-slate-100 text-center tabular-nums focus:outline-none"
             />
-            <span>Konektor:</span>
+            <span>Konektor</span>
             <input
               aria-label="Maks Panggilan Konektor"
               type="number"
@@ -459,19 +486,7 @@ function LiveInvestigationCanvasInner({
               onChange={(e) =>
                 setGuardrails((g) => ({ ...g, maxConnectorCalls: Number(e.target.value) || 12 }))
               }
-              className="w-10 bg-transparent text-slate-100 text-center focus:outline-none"
-            />
-            <span>Paralel:</span>
-            <input
-              aria-label="Maks Paralel"
-              type="number"
-              min={1}
-              max={8}
-              value={guardrails.maxParallelTasks}
-              onChange={(e) =>
-                setGuardrails((g) => ({ ...g, maxParallelTasks: Number(e.target.value) || 4 }))
-              }
-              className="w-10 bg-transparent text-slate-100 text-center focus:outline-none"
+              className="w-9 bg-transparent text-slate-100 text-center tabular-nums focus:outline-none"
             />
           </div>
         </div>
@@ -482,11 +497,11 @@ function LiveInvestigationCanvasInner({
               aria-label="Pilih Run Eksekusi"
               value={effectiveRunId || ''}
               onChange={(e) => onSelectRunId(e.target.value || null)}
-              className="bg-[#141D28] border border-slate-800 rounded px-2 py-1 text-xs font-mono text-slate-200 max-w-[180px]"
+              className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs font-mono text-slate-200 max-w-[160px]"
             >
               {runs.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.id} ({r.status})
+                  {r.id}
                 </option>
               ))}
             </select>
@@ -496,10 +511,10 @@ function LiveInvestigationCanvasInner({
             type="button"
             disabled={starting}
             onClick={handleStartRun}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-40 whitespace-nowrap"
           >
             <Play className="w-3.5 h-3.5" />
-            <span>{starting ? 'Memulai...' : 'Jalankan LangGraph'}</span>
+            <span>{starting ? 'Memulai...' : 'Jalankan Alur'}</span>
           </button>
 
           {isRunActive && (
@@ -507,7 +522,7 @@ function LiveInvestigationCanvasInner({
               <button
                 type="button"
                 onClick={() => handleControl(activeRun?.status === 'PAUSED' ? 'resume' : 'pause')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border border-amber-700/70 bg-amber-950/40 text-amber-300"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-amber-700/70 bg-amber-950/40 text-amber-300"
               >
                 <Pause className="w-3.5 h-3.5" />
                 <span>{activeRun?.status === 'PAUSED' ? 'Lanjutkan' : 'Jeda'}</span>
@@ -515,7 +530,7 @@ function LiveInvestigationCanvasInner({
               <button
                 type="button"
                 onClick={() => handleControl('cancel')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border border-rose-700/70 bg-rose-950/40 text-rose-300"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-rose-700/70 bg-rose-950/40 text-rose-300"
               >
                 <Square className="w-3.5 h-3.5" />
                 <span>Batalkan</span>
@@ -528,17 +543,17 @@ function LiveInvestigationCanvasInner({
               <button
                 type="button"
                 onClick={handleForkRun}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
               >
-                <GitBranch className="w-3.5 h-3.5 text-teal-400" />
-                <span>Fork Run</span>
+                <GitBranch className="w-3.5 h-3.5 text-slate-400" />
+                <span>Cabangkan</span>
               </button>
               <button
                 type="button"
                 onClick={() => onOpenReplay(effectiveRunId)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
               >
-                <History className="w-3.5 h-3.5 text-cyan-400" />
+                <History className="w-3.5 h-3.5 text-slate-400" />
                 <span>Replay</span>
               </button>
             </>
@@ -552,7 +567,7 @@ function LiveInvestigationCanvasInner({
             notice.kind === 'error'
               ? 'bg-rose-950/50 border-rose-900/60 text-rose-200'
               : notice.kind === 'success'
-                ? 'bg-teal-950/40 border-teal-900/60 text-teal-200'
+                ? 'bg-emerald-950/40 border-emerald-900/60 text-emerald-200'
                 : 'bg-cyan-950/40 border-cyan-900/60 text-cyan-200'
           }`}
         >
@@ -565,15 +580,18 @@ function LiveInvestigationCanvasInner({
 
       {/* Split: Read-Only Graph + Right Runtime/Approval Inspector */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <div className="flex-1 relative min-w-0 bg-[#090D12]" data-testid="live-canvas-container">
-          <div className="absolute top-3 left-3 z-10 flex items-center gap-2 bg-[#111822]/95 border border-slate-800 rounded px-3 py-1.5 text-xs">
-            <span className="text-slate-400">Mode Read-Only Runtime</span>
+        <div
+          ref={canvasWrapRef}
+          className="flex-1 relative min-w-0 bg-[#090D12]"
+          data-testid="live-canvas-container"
+        >
+          <div className="absolute top-3 left-3 z-10 flex items-center gap-3 bg-[#111822]/95 border border-slate-800 rounded-md px-3 py-1.5 text-xs">
+            <span className="text-slate-400">Eksekusi aktif</span>
             {activeRun && <ExecutionStateIndicator state={activeRun.status} />}
             {activeRun && (
-              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                Putaran {activeRun.current_round}/{activeRun.guardrails.maxRounds} · Konektor{' '}
-                {activeRun.connector_calls_used}/{activeRun.guardrails.maxConnectorCalls} · Token{' '}
-                {activeRun.tokens_used}
+              <span className="text-slate-400 tabular-nums">
+                Putaran {activeRun.current_round}/{activeRun.guardrails.maxRounds} ·{' '}
+                {activeRun.connector_calls_used}/{activeRun.guardrails.maxConnectorCalls} panggilan
               </span>
             )}
           </div>
@@ -584,84 +602,89 @@ function LiveInvestigationCanvasInner({
             nodeTypes={nodeTypes}
             nodesDraggable={false}
             nodesConnectable={false}
+            onInit={(instance) => {
+              rfInstanceRef.current = instance;
+              requestAnimationFrame(() => {
+                instance.fitView({ padding: 0.16, maxZoom: 1.02 });
+              });
+            }}
             onNodeClick={(_e, node) => setSelectedNodeId(node.id)}
+            minZoom={0.55}
+            maxZoom={1.5}
             fitView
-            fitViewOptions={{ padding: 0.24 }}
+            fitViewOptions={{ padding: 0.16, maxZoom: 1.02 }}
           >
             <Background color="#1A2433" gap={20} size={1} />
             <Controls showInteractive={false} />
             <MiniMap
+              style={{ width: 132, height: 86 }}
+              pannable
+              zoomable
               nodeColor={(n) => {
                 const d = n.data as WorkflowNodeData | undefined;
-                if (d?.status === 'COMPLETED' || d?.status === 'CACHED') return '#14B8A6';
+                if (d?.status === 'COMPLETED' || d?.status === 'CACHED') return '#10B981';
                 if (d?.status === 'RUNNING') return '#06B6D4';
                 if (d?.status === 'FAILED') return '#F43F5E';
-                if (d?.status === 'AWAITING_APPROVAL') return '#F59E0B';
-                return '#334155';
+                if (d?.status === 'AWAITING_APPROVAL' || d?.status === 'PARTIALLY_COMPLETED')
+                  return '#F59E0B';
+                if (d?.agentRole) return AGENT_IDENTITIES[d.agentRole].hex;
+                return '#475569';
               }}
-              maskColor="rgba(9, 13, 18, 0.75)"
+              maskColor="rgba(9, 13, 18, 0.78)"
             />
           </ReactFlow>
         </div>
 
         {/* Right Panel: Proposals, Task Retry, and Live Event Stream */}
-        <aside className="w-96 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
+        <aside className="w-88 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+          <div className="flex-1 overflow-y-auto p-4 space-y-5">
             {/* Branch Proposals & Approval */}
             <section className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                  <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Proposal Cabang & Persetujuan ({proposals.length})</span>
-                </h2>
-              </div>
+              <h2 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-400" />
+                <span>Usulan Cabang ({proposals.length})</span>
+              </h2>
 
               {proposals.length === 0 ? (
-                <div className="text-xs text-slate-500 bg-[#111822] border border-slate-800 rounded p-2.5">
-                  Belum ada proposal ekspansi cabang pada run ini.
+                <div className="text-xs text-slate-500">
+                  Belum ada usulan ekspansi cabang pada eksekusi ini.
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="divide-y divide-slate-800/80 border-t border-b border-slate-800">
                   {proposals.map((prop) => (
-                    <div
-                      key={prop.id}
-                      className="p-2.5 rounded-lg border border-slate-800 bg-[#111822] space-y-2"
-                    >
+                    <div key={prop.id} className="py-2.5 space-y-1.5">
                       <div className="flex items-start justify-between gap-2">
                         <div className="text-xs font-semibold text-slate-100">{prop.label}</div>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-700 text-amber-300 shrink-0">
-                          {prop.status}
+                        <span className="text-[11px] text-amber-300 shrink-0">
+                          {PROPOSAL_STATUS_LABELS[prop.status] || prop.status}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-400 leading-relaxed">{prop.rationale}</p>
-                      <div className="text-[10px] font-mono text-slate-500">
-                        {prop.connector_id} · {JSON.stringify(prop.params)}
-                      </div>
+                      <p className="text-xs text-slate-400 leading-relaxed">{prop.rationale}</p>
                       {prop.status === 'PENDING' && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
                           <button
                             type="button"
                             disabled={resolvingProposalId === prop.id}
                             onClick={() => handleResolveProposal(prop.id, 'APPROVE_RUN_ONLY')}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-teal-700 hover:bg-teal-600 text-[11px] font-medium text-white"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-[11px] font-medium text-white"
                           >
                             <Check className="w-3 h-3" />
-                            <span>Setujui Run Ini</span>
+                            <span>Setujui</span>
                           </button>
                           <button
                             type="button"
                             disabled={resolvingProposalId === prop.id}
                             onClick={() => handleResolveProposal(prop.id, 'PROMOTE_TO_WORKFLOW')}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-cyan-700 hover:bg-cyan-600 text-[11px] font-medium text-white"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-cyan-600 hover:bg-cyan-500 text-[11px] font-medium text-white"
                           >
                             <GitBranch className="w-3 h-3" />
-                            <span>Promosikan Blueprint</span>
+                            <span>Promosikan</span>
                           </button>
                           <button
                             type="button"
                             disabled={resolvingProposalId === prop.id}
                             onClick={() => handleResolveProposal(prop.id, 'REJECT')}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-800 bg-rose-950/40 text-[11px] text-rose-300 hover:bg-rose-900/50"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-800 text-[11px] text-rose-300 hover:bg-rose-950/40"
                           >
                             <XCircle className="w-3 h-3" />
                             <span>Tolak</span>
@@ -674,26 +697,27 @@ function LiveInvestigationCanvasInner({
               )}
             </section>
 
-            {/* Runtime Tasks & Per-Task Idempotent Retry */}
+            {/* Runtime Tasks */}
             <section className="space-y-2.5 pt-3 border-t border-slate-800">
               <h2 className="text-xs font-semibold text-slate-200">
-                Tugas Runtime ({tasks.length})
+                Tugas Eksekusi ({tasks.length})
               </h2>
 
               {selectedTask && (
-                <div className="p-2.5 rounded border border-cyan-800/70 bg-cyan-950/20 text-xs space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-cyan-200">{selectedTask.label}</span>
+                <div className="p-3 rounded-lg border border-cyan-800/60 bg-[#121D2B] text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-100">{selectedTask.label}</span>
                     <ExecutionStateIndicator state={selectedTask.status} compact />
                   </div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    Percobaan #{selectedTask.attempt} · Key {selectedTask.idempotency_key}
+                  <div className="text-[11px] text-slate-400 tabular-nums">
+                    Percobaan #{selectedTask.attempt}
+                    {selectedTask.execution_ms !== null ? ` · ${selectedTask.execution_ms} ms` : ''}
                   </div>
                   {selectedTask.output_preview && (
-                    <div className="text-[11px] text-slate-300">{selectedTask.output_preview}</div>
+                    <div className="text-xs text-slate-300">{selectedTask.output_preview}</div>
                   )}
                   {selectedTask.error_message && (
-                    <div className="text-[11px] text-rose-300">{selectedTask.error_message}</div>
+                    <div className="text-xs text-rose-300">{selectedTask.error_message}</div>
                   )}
                   {(selectedTask.status === 'FAILED' ||
                     selectedTask.status === 'PARTIALLY_COMPLETED') && (
@@ -701,26 +725,26 @@ function LiveInvestigationCanvasInner({
                       type="button"
                       disabled={retryingTaskId === selectedTask.id}
                       onClick={() => handleRetryTask(selectedTask.id)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-[11px] font-semibold text-white"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white"
                     >
                       <RefreshCw className="w-3 h-3" />
-                      <span>Coba Ulang Tugas (Idempoten)</span>
+                      <span>Coba Ulang Tugas</span>
                     </button>
                   )}
                 </div>
               )}
 
-              <div className="space-y-1.5">
+              <div className="divide-y divide-slate-800/70 border-t border-slate-800/70">
                 {tasks.map((t) => (
                   <div
                     key={t.id}
-                    className="p-2 rounded border border-slate-800 bg-[#111822] flex items-center justify-between gap-2 text-xs"
+                    className="py-2 flex items-center justify-between gap-2 text-xs"
                   >
                     <div className="min-w-0">
                       <div className="text-slate-200 font-medium truncate">{t.label}</div>
-                      <div className="text-[10px] font-mono text-slate-500">
+                      <div className="text-[11px] text-slate-500 tabular-nums">
                         Tahap {t.stage_index + 1} · #{t.attempt}
-                        {t.execution_ms !== null ? ` · ${t.execution_ms}ms` : ''}
+                        {t.execution_ms !== null ? ` · ${t.execution_ms} ms` : ''}
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -742,25 +766,26 @@ function LiveInvestigationCanvasInner({
               </div>
             </section>
 
-            {/* Live Append-Only Event Stream */}
+            {/* Live Event Stream */}
             <section className="space-y-2 pt-3 border-t border-slate-800">
               <h2 className="text-xs font-semibold text-slate-200">
-                Event Eksekusi SSE ({events.length})
+                Log Peristiwa Langsung ({events.length})
               </h2>
-              <div className="max-h-52 overflow-y-auto space-y-1 font-mono text-[11px]">
+              <div className="max-h-52 overflow-y-auto divide-y divide-slate-800/60 text-xs">
                 {[...events].reverse().map((ev) => (
                   <div
                     key={ev.id}
-                    className="p-1.5 rounded bg-[#0A0F15] border border-slate-800/70 flex items-start justify-between gap-2"
+                    className="py-1.5 flex items-start justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <span className="text-cyan-400">#{ev.seq}</span>{' '}
-                      <span className="text-slate-200">{ev.event_type}</span>
-                      {ev.blueprint_node_id && (
-                        <span className="text-slate-500"> ({ev.blueprint_node_id})</span>
-                      )}
+                      <span className="font-mono text-cyan-400">#{ev.seq}</span>{' '}
+                      <span className="text-slate-200">
+                        {ev.event_type.replace(/_/g, ' ').toLowerCase()}
+                      </span>
                     </div>
-                    <span className="text-slate-500 shrink-0">{ev.created_at.slice(11, 19)}</span>
+                    <span className="text-slate-500 shrink-0 tabular-nums">
+                      {formatTimestamp(ev.created_at)}
+                    </span>
                   </div>
                 ))}
               </div>

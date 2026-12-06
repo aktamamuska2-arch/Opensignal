@@ -12,6 +12,7 @@ import {
   type Connection,
   type Edge,
   type Node,
+  type ReactFlowInstance,
   ReactFlowProvider,
   useReactFlow,
 } from '@xyflow/react';
@@ -23,6 +24,7 @@ import {
   Download,
   GitCommitHorizontal,
   LayoutGrid,
+  MoreHorizontal,
   Plus,
   Redo2,
   Save,
@@ -38,6 +40,11 @@ import { OsintCustomNode } from './OsintCustomNode';
 import { NODE_LIBRARY, NODE_LIBRARY_MAP } from '@/lib/opensignal/node-library';
 import { computeAutoLayout, isConnectionValid } from '@/lib/opensignal/workflow-rules';
 import { validateWorkflowBlueprint } from '@/lib/opensignal/workflow-validation';
+import {
+  AGENT_IDENTITIES,
+  formatConfigKey,
+  formatTimestamp,
+} from '@/lib/opensignal/labels';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type {
   NodeCategory,
@@ -81,6 +88,7 @@ function DesignCanvasInner({
   const [versionLabel, setVersionLabel] = useState('');
   const [publishing, setPublishing] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
 
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
   const [templates, setTemplates] = useState<WorkflowTemplateRecord[]>([]);
@@ -97,6 +105,27 @@ function DesignCanvasInner({
   const redoRef = useRef<Array<{ nodes: Node<WorkflowNodeData>[]; edges: Edge[] }>>([]);
   const clipboardRef = useRef<Node<WorkflowNodeData> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const canvasWrapRef = useRef<HTMLDivElement | null>(null);
+  const rfInstanceRef = useRef<ReactFlowInstance<Node<WorkflowNodeData>, Edge> | null>(null);
+  const initialFitDoneRef = useRef(false);
+
+  // Run fitView reliably once the center pane has its final settled width/height
+  useEffect(() => {
+    const el = canvasWrapRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 200 || rect.height < 200) return;
+      if (!initialFitDoneRef.current && rfInstanceRef.current) {
+        initialFitDoneRef.current = true;
+        requestAnimationFrame(() => {
+          rfInstanceRef.current?.fitView({ padding: 0.16, maxZoom: 1.02 });
+        });
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const pushHistory = useCallback(() => {
     historyRef.current = [
@@ -151,7 +180,7 @@ function DesignCanvasInner({
       if (!schemaCheck.valid) {
         setStatusNotice({
           kind: 'error',
-          text: `Validasi skema gagal: ${schemaCheck.errors[0] || 'periksa koneksi/simpul.'}`,
+          text: `Validasi skema gagal: ${schemaCheck.errors[0] || 'periksa koneksi atau simpul.'}`,
         });
         return false;
       }
@@ -214,7 +243,7 @@ function DesignCanvasInner({
       setVersionLabel('');
       setStatusNotice({
         kind: 'success',
-        text: `Versi immutable ${data.version?.label || 'baru'} diterbitkan & diaktifkan.`,
+        text: `Versi ${data.version?.label || 'baru'} diterbitkan dan diaktifkan.`,
       });
       await onRefreshBundle();
     } catch (err) {
@@ -228,6 +257,7 @@ function DesignCanvasInner({
   };
 
   const loadTemplates = async () => {
+    setMoreMenuOpen(false);
     setTemplatesModalOpen(true);
     const res = await authFetch('/api/templates');
     if (res.ok) {
@@ -243,9 +273,9 @@ function DesignCanvasInner({
     setTemplatesModalOpen(false);
     setStatusNotice({
       kind: 'info',
-      text: `Templat "${tpl.name}" diterapkan ke kanvas draf. Simpan atau terbitkan versi baru.`,
+      text: `Templat "${tpl.name}" diterapkan ke kanvas draf.`,
     });
-    setTimeout(() => fitView({ padding: 0.25 }), 50);
+    setTimeout(() => fitView({ padding: 0.16, maxZoom: 1.02 }), 60);
   };
 
   const handleSaveAsTemplate = async (e: React.FormEvent) => {
@@ -309,7 +339,7 @@ function DesignCanvasInner({
             label: outPort?.label || 'Data',
             style: { stroke: '#14B8A6' },
             labelStyle: { fill: '#94A3B8', fontSize: 11 },
-            labelBgStyle: { fill: '#0E141B', fillOpacity: 0.9 },
+            labelBgStyle: { fill: '#0E141C', fillOpacity: 0.9 },
           },
           eds
         )
@@ -327,8 +357,8 @@ function DesignCanvasInner({
 
       const id = `node-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
       const pos = dropPosition ?? {
-        x: 120 + (nodes.length % 4) * 280,
-        y: 80 + Math.floor(nodes.length / 4) * 160,
+        x: 40 + (nodes.length % 3) * 276,
+        y: 40 + Math.floor(nodes.length / 3) * 152,
       };
 
       const newNode: Node<WorkflowNodeData> = {
@@ -370,7 +400,7 @@ function DesignCanvasInner({
       const dup: Node<WorkflowNodeData> = {
         ...structuredClone(nodeToDup),
         id,
-        position: { x: nodeToDup.position.x + 40, y: nodeToDup.position.y + 40 },
+        position: { x: nodeToDup.position.x + 36, y: nodeToDup.position.y + 36 },
         selected: true,
         data: {
           ...structuredClone(nodeToDup.data),
@@ -424,10 +454,12 @@ function DesignCanvasInner({
       edges as unknown as WorkflowEdge[]
     );
     setNodes(next as Node<WorkflowNodeData>[]);
-    setTimeout(() => fitView({ padding: 0.28 }), 40);
+    setMoreMenuOpen(false);
+    setTimeout(() => fitView({ padding: 0.16, maxZoom: 1.02 }), 50);
   }, [nodes, edges, pushHistory, setNodes, fitView]);
 
   const handleExportWorkflowJson = () => {
+    setMoreMenuOpen(false);
     const blob = new Blob(
       [JSON.stringify({ title, nodes, edges }, null, 2)],
       { type: 'application/json' }
@@ -451,16 +483,17 @@ function DesignCanvasInner({
         if (!check.valid) {
           setStatusNotice({
             kind: 'error',
-            text: `Impor ditolak oleh validator skema: ${check.errors[0]}`,
+            text: `Impor ditolak: ${check.errors[0]}`,
           });
           return;
         }
         pushHistory();
         setNodes(check.nodes as Node<WorkflowNodeData>[]);
         setEdges(check.edges as Edge[]);
-        setStatusNotice({ kind: 'success', text: 'Blueprint JSON tervalidasi dan diimpor.' });
+        setStatusNotice({ kind: 'success', text: 'Blueprint JSON berhasil diimpor.' });
+        setTimeout(() => fitView({ padding: 0.16, maxZoom: 1.02 }), 50);
       } catch {
-        setStatusNotice({ kind: 'error', text: 'File JSON alur kerja tidak valid.' });
+        setStatusNotice({ kind: 'error', text: 'Berkas JSON alur kerja tidak valid.' });
       }
     };
     reader.readAsText(file);
@@ -478,10 +511,10 @@ function DesignCanvasInner({
   };
 
   const categories: Array<{ id: NodeCategory; title: string }> = [
-    { id: 'acquisition', title: 'A. Akuisisi Data' },
-    { id: 'processing', title: 'B. Pemrosesan' },
-    { id: 'intelligence', title: 'C. Intelijen' },
-    { id: 'storage', title: 'D. Penyimpanan' },
+    { id: 'acquisition', title: 'Akuisisi Data' },
+    { id: 'processing', title: 'Pemrosesan' },
+    { id: 'intelligence', title: 'Intelijen Agen' },
+    { id: 'storage', title: 'Penyimpanan & Graf' },
   ];
 
   const filteredLibrary = useMemo(() => {
@@ -497,71 +530,52 @@ function DesignCanvasInner({
 
   return (
     <div className="flex flex-col h-full bg-[#090D12]">
-      {/* Design Toolbar */}
-      <div className="h-12 px-3 border-b border-slate-800 bg-[#0E141C] flex items-center justify-between gap-3 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Compact Single-Row Design Toolbar */}
+      <div className="h-12 px-3 border-b border-slate-800 bg-[#0E141C] flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <input
             aria-label="Judul Investigasi"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            className="bg-[#141D28] border border-slate-800 rounded px-2.5 py-1 text-xs font-semibold text-slate-100 w-48 md:w-64 focus:outline-none focus:border-cyan-500"
+            className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs font-semibold text-slate-100 w-44 sm:w-60 focus:outline-none focus:border-cyan-500"
           />
 
           <span
-            className={`inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded border whitespace-nowrap ${
-              schemaCheck.valid
-                ? 'text-teal-300 border-teal-800/70 bg-teal-950/30'
-                : 'text-rose-300 border-rose-800/70 bg-rose-950/30'
+            className={`inline-flex items-center gap-1.5 text-xs whitespace-nowrap ${
+              schemaCheck.valid ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
             {schemaCheck.valid ? (
-              <CheckCircle2 className="w-3 h-3" />
+              <CheckCircle2 className="w-3.5 h-3.5" />
             ) : (
-              <AlertTriangle className="w-3 h-3" />
+              <AlertTriangle className="w-3.5 h-3.5" />
             )}
-            <span>{schemaCheck.valid ? 'Skema DAG Valid' : `${schemaCheck.errors.length} Galat Skema`}</span>
+            <span>{schemaCheck.valid ? 'Alur valid' : `${schemaCheck.errors.length} galat`}</span>
           </span>
 
           {activeVersion && (
-            <span className="text-[11px] font-mono text-cyan-300 border border-cyan-800/70 bg-cyan-950/30 px-2 py-0.5 rounded whitespace-nowrap">
-              Aktif: v{activeVersion.version_number}
+            <span className="hidden md:inline text-xs text-slate-400 tabular-nums whitespace-nowrap">
+              Versi v{activeVersion.version_number}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            onClick={loadTemplates}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 whitespace-nowrap"
-          >
-            <BookTemplate className="w-3.5 h-3.5 text-cyan-400" />
-            <span>Pustaka Templat</span>
-          </button>
-
+        <div className="flex items-center gap-2 shrink-0 relative">
           <button
             type="button"
             disabled={saving}
             onClick={() => handleSaveDraft(false)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{saving ? 'Menyimpan...' : 'Simpan Draf'}</span>
           </button>
 
-          <input
-            aria-label="Label versi baru"
-            value={versionLabel}
-            onChange={(e) => setVersionLabel(e.target.value)}
-            placeholder="Label versi (opsional)"
-            className="hidden xl:block w-36 bg-[#141D28] border border-slate-800 rounded px-2 py-1 text-xs text-slate-200 placeholder:text-slate-500"
-          />
-
           <button
             type="button"
             disabled={publishing || !schemaCheck.valid}
             onClick={handlePublishVersion}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded bg-cyan-600 text-white hover:bg-cyan-500 disabled:opacity-40 whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 text-white hover:bg-cyan-500 disabled:opacity-40 whitespace-nowrap"
           >
             <GitCommitHorizontal className="w-3.5 h-3.5" />
             <span>{publishing ? 'Menerbitkan...' : 'Terbitkan Versi'}</span>
@@ -571,54 +585,97 @@ function DesignCanvasInner({
             <button
               type="button"
               onClick={onOpenLiveRun}
-              className="px-2.5 py-1.5 text-xs font-medium rounded border border-teal-700/70 bg-teal-950/30 text-teal-300 hover:bg-teal-900/40 whitespace-nowrap"
+              className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:text-white whitespace-nowrap"
             >
-              Ke Kanvas Langsung →
+              Jalankan →
             </button>
           )}
 
-          <div className="h-5 w-px bg-slate-800 mx-0.5" />
+          {/* Overflow Menu */}
+          <button
+            type="button"
+            aria-label="Menu alat kanvas lainnya"
+            onClick={() => setMoreMenuOpen((v) => !v)}
+            className="p-1.5 rounded-md border border-slate-800 bg-[#141D28] text-slate-300 hover:text-white"
+          >
+            <MoreHorizontal className="w-4 h-4" />
+          </button>
 
-          <button
-            type="button"
-            aria-label="Undo"
-            onClick={handleUndo}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Redo"
-            onClick={handleRedo}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <Redo2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Tata Letak Otomatis"
-            onClick={handleAutoLayout}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <LayoutGrid className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Ekspor JSON"
-            onClick={handleExportWorkflowJson}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <Download className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="Impor JSON"
-            onClick={() => fileInputRef.current?.click()}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <Upload className="w-3.5 h-3.5" />
-          </button>
+          {moreMenuOpen && (
+            <div className="absolute right-0 top-10 z-40 w-52 bg-[#111924] border border-slate-700/80 rounded-lg shadow-xl p-1.5 text-xs space-y-0.5">
+              <button
+                type="button"
+                onClick={loadTemplates}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <BookTemplate className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Pustaka Templat</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleAutoLayout}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-slate-400" />
+                <span>Rapikan Tata Letak</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleUndo();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <Undo2 className="w-3.5 h-3.5 text-slate-400" />
+                <span>Urungkan (Undo)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  handleRedo();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <Redo2 className="w-3.5 h-3.5 text-slate-400" />
+                <span>Ulangi (Redo)</span>
+              </button>
+              <div className="my-1 border-t border-slate-800" />
+              <button
+                type="button"
+                onClick={handleExportWorkflowJson}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <Download className="w-3.5 h-3.5 text-slate-400" />
+                <span>Ekspor JSON Alur</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  fileInputRef.current?.click();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <Upload className="w-3.5 h-3.5 text-slate-400" />
+                <span>Impor JSON Alur</span>
+              </button>
+              <div className="my-1 border-t border-slate-800" />
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  onNavigateSettings();
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <Settings className="w-3.5 h-3.5 text-slate-400" />
+                <span>Pengaturan Agen Groq</span>
+              </button>
+            </div>
+          )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -626,14 +683,6 @@ function DesignCanvasInner({
             className="hidden"
             onChange={handleImportWorkflowJson}
           />
-          <button
-            type="button"
-            aria-label="Pengaturan Agen Groq"
-            onClick={onNavigateSettings}
-            className="p-1.5 rounded border border-slate-800 text-slate-300 hover:bg-slate-800"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
         </div>
       </div>
 
@@ -643,7 +692,7 @@ function DesignCanvasInner({
             statusNotice.kind === 'error'
               ? 'bg-rose-950/50 border-rose-900/60 text-rose-200'
               : statusNotice.kind === 'success'
-                ? 'bg-teal-950/40 border-teal-900/60 text-teal-200'
+                ? 'bg-emerald-950/40 border-emerald-900/60 text-emerald-200'
                 : 'bg-cyan-950/40 border-cyan-900/60 text-cyan-200'
           }`}
         >
@@ -661,17 +710,17 @@ function DesignCanvasInner({
       {/* Main 3-Panel Split */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* LEFT PANEL: Node & Source Library */}
-        <aside className="w-64 shrink-0 border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+        <aside className="w-60 shrink-0 border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
           <div className="p-3 border-b border-slate-800 space-y-2">
-            <div className="text-xs font-semibold text-slate-200">Pustaka Simpul & Sumber</div>
+            <div className="text-xs font-semibold text-slate-200">Pustaka Simpul</div>
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
               <input
                 aria-label="Cari simpul di pustaka"
                 value={libraryQuery}
                 onChange={(e) => setLibraryQuery(e.target.value)}
                 placeholder="Cari konektor atau agen..."
-                className="w-full bg-[#141D28] border border-slate-800 rounded pl-8 pr-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+                className="w-full bg-[#141D28] border border-slate-800 rounded-md pl-8 pr-2.5 py-1 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
               />
             </div>
           </div>
@@ -681,8 +730,8 @@ function DesignCanvasInner({
               const items = filteredLibrary.filter((i) => i.category === cat.id);
               if (items.length === 0) return null;
               return (
-                <div key={cat.id} className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-400 px-1">{cat.title}</div>
+                <div key={cat.id} className="space-y-1">
+                  <div className="text-[11px] font-medium text-slate-400 px-1.5">{cat.title}</div>
                   <div className="space-y-1">
                     {items.map((item) => (
                       <div
@@ -691,14 +740,16 @@ function DesignCanvasInner({
                         onDragStart={(e) =>
                           e.dataTransfer.setData('application/opensignal-node', item.type)
                         }
-                        className="group flex items-center justify-between gap-2 px-2.5 py-2 rounded border border-slate-800/80 bg-[#111822] hover:border-cyan-700/70 cursor-grab active:cursor-grabbing"
+                        className="group flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md hover:bg-[#141D29] cursor-grab active:cursor-grabbing"
                       >
                         <div className="min-w-0">
                           <div className="text-xs font-medium text-slate-200 truncate">
                             {item.label}
                           </div>
-                          <div className="text-[10px] text-slate-500 truncate">
-                            {item.connectorId || item.agentRole || item.category}
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {item.agentRole
+                              ? AGENT_IDENTITIES[item.agentRole].title
+                              : item.description}
                           </div>
                         </div>
                         <button
@@ -719,7 +770,11 @@ function DesignCanvasInner({
         </aside>
 
         {/* CENTER PANEL: Draft Blueprint Canvas */}
-        <div className="flex-1 relative min-w-0 bg-[#090D12]" data-testid="design-canvas-container">
+        <div
+          ref={canvasWrapRef}
+          className="flex-1 relative min-w-0 bg-[#090D12]"
+          data-testid="design-canvas-container"
+        >
           <div className="absolute top-3 left-3 z-10 flex items-center gap-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-2" />
@@ -736,16 +791,16 @@ function DesignCanvasInner({
                     if (match) setSelectedNodeId(match.id);
                   }
                 }}
-                placeholder="Cari simpul draf..."
-                className="bg-[#111822]/95 border border-slate-800 rounded pl-8 pr-3 py-1 text-xs text-slate-200 w-44 focus:outline-none focus:border-cyan-500"
+                placeholder="Cari simpul..."
+                className="bg-[#111822]/95 border border-slate-800 rounded-md pl-8 pr-3 py-1 text-xs text-slate-200 w-40 focus:outline-none focus:border-cyan-500"
               />
             </div>
             <button
               type="button"
-              onClick={() => fitView({ padding: 0.28 })}
-              className="px-2.5 py-1 text-xs rounded border border-slate-800 bg-[#111822]/95 text-slate-300 hover:text-white"
+              onClick={() => fitView({ padding: 0.16, maxZoom: 1.02 })}
+              className="px-2.5 py-1 text-xs rounded-md border border-slate-800 bg-[#111822]/95 text-slate-300 hover:text-white"
             >
-              Pas ke Layar
+              Pas ke layar
             </button>
           </div>
 
@@ -753,6 +808,12 @@ function DesignCanvasInner({
             nodes={nodes}
             edges={edges}
             nodeTypes={nodeTypes}
+            onInit={(instance) => {
+              rfInstanceRef.current = instance;
+              requestAnimationFrame(() => {
+                instance.fitView({ padding: 0.16, maxZoom: 1.02 });
+              });
+            }}
             onNodesChange={onNodesChange}
             onEdgesChange={onEdgesChange}
             onConnect={onConnect}
@@ -764,24 +825,34 @@ function DesignCanvasInner({
             onNodeClick={(_e, node) => setSelectedNodeId(node.id)}
             snapToGrid
             snapGrid={[16, 16]}
-            minZoom={0.2}
-            maxZoom={1.8}
+            minZoom={0.55}
+            maxZoom={1.5}
             fitView
-            fitViewOptions={{ padding: 0.22 }}
+            fitViewOptions={{ padding: 0.16, maxZoom: 1.02 }}
           >
             <Background color="#1A2433" gap={20} size={1} />
             <Controls />
             <MiniMap
-              nodeColor={() => '#334155'}
-              maskColor="rgba(9, 13, 18, 0.75)"
+              style={{ width: 132, height: 86 }}
+              pannable
+              zoomable
+              nodeColor={(n) => {
+                const d = n.data as WorkflowNodeData | undefined;
+                if (d?.agentRole) return AGENT_IDENTITIES[d.agentRole].hex;
+                if (d?.status === 'COMPLETED' || d?.status === 'CACHED') return '#10B981';
+                if (d?.status === 'RUNNING') return '#06B6D4';
+                if (d?.status === 'FAILED') return '#F43F5E';
+                return '#475569';
+              }}
+              maskColor="rgba(9, 13, 18, 0.78)"
             />
           </ReactFlow>
         </div>
 
         {/* RIGHT PANEL: Draft Node Inspector + Immutable Versions */}
-        <aside className="w-80 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
-          <div className="px-3.5 py-2.5 border-b border-slate-800 flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-200">Inspektor Blueprint</span>
+        <aside className="w-76 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+          <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
+            <span className="text-xs font-semibold text-slate-200">Inspektor Simpul</span>
             {selectedNode && (
               <div className="flex items-center gap-1">
                 <button
@@ -804,41 +875,45 @@ function DesignCanvasInner({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-3.5 space-y-5">
+          <div className="flex-1 overflow-y-auto p-4 space-y-5">
             {!selectedNode ? (
               <div className="text-xs text-slate-500">
-                Pilih simpul pada kanvas untuk mengonfigurasi parameter sebelum menerbitkan versi blueprint.
+                Pilih simpul pada kanvas untuk mengonfigurasi parameternya.
               </div>
             ) : (
               <div className="space-y-3">
                 <div>
                   <div className="text-sm font-semibold text-slate-100">{selectedNode.data.label}</div>
-                  <div className="text-[11px] font-mono text-slate-400">
-                    {selectedNode.id} · {selectedNode.data.nodeType}
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    {selectedNode.data.agentRole
+                      ? AGENT_IDENTITIES[selectedNode.data.agentRole].title
+                      : NODE_LIBRARY_MAP.get(selectedNode.data.nodeType)?.description || 'Langkah alur kerja'}
                   </div>
                 </div>
 
-                <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
-                  <div className="text-xs font-semibold text-slate-300">Konfigurasi Parameter</div>
+                <div className="space-y-3 pt-3 border-t border-slate-800/80">
+                  <div className="text-xs font-semibold text-slate-300">Parameter</div>
                   {Object.keys(selectedNode.data.config || {}).length === 0 ? (
                     <div className="text-xs text-slate-500">
-                      Simpul ini tidak memerlukan parameter tambahan.
+                      Tidak ada parameter tambahan untuk simpul ini.
                     </div>
                   ) : (
                     Object.entries(selectedNode.data.config).map(([key, val]) => (
                       <div key={key} className="space-y-1">
-                        <label className="block text-[11px] font-mono text-slate-400">{key}</label>
+                        <label className="block text-xs text-slate-300">
+                          {formatConfigKey(key)}
+                        </label>
                         {typeof val === 'boolean' ? (
                           <button
                             type="button"
                             onClick={() => updateSelectedNodeConfig(key, !val)}
-                            className={`px-2.5 py-1 text-xs rounded border ${
+                            className={`px-3 py-1.5 text-xs font-medium rounded-md border transition-colors ${
                               val
                                 ? 'border-cyan-700 bg-cyan-950/40 text-cyan-200'
                                 : 'border-slate-700 bg-[#141D28] text-slate-400'
                             }`}
                           >
-                            {val ? 'Aktif (true)' : 'Nonaktif (false)'}
+                            {val ? 'Aktif' : 'Nonaktif'}
                           </button>
                         ) : (
                           <input
@@ -850,7 +925,7 @@ function DesignCanvasInner({
                                 typeof val === 'number' ? Number(e.target.value) : e.target.value
                               )
                             }
-                            className="w-full bg-[#141D28] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:border-cyan-500"
+                            className="w-full bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
                           />
                         )}
                       </div>
@@ -860,27 +935,31 @@ function DesignCanvasInner({
               </div>
             )}
 
-            {/* Immutable Workflow Versions History */}
-            <div className="space-y-2 pt-3 border-t border-slate-800/80">
-              <div className="text-xs font-semibold text-slate-300">
-                Riwayat Versi Blueprint (Immutable)
-              </div>
-              <div className="space-y-1.5">
+            {/* Version Publish Input & History */}
+            <div className="space-y-2.5 pt-3 border-t border-slate-800/80">
+              <div className="text-xs font-semibold text-slate-300">Versi Alur Kerja</div>
+              <input
+                aria-label="Label versi baru"
+                value={versionLabel}
+                onChange={(e) => setVersionLabel(e.target.value)}
+                placeholder="Label versi baru (opsional)"
+                className="w-full bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
+              />
+
+              <div className="divide-y divide-slate-800/70 border-t border-slate-800/70">
                 {versions.map((ver) => {
                   const isActive = ver.id === bundle.investigation.active_version_id;
                   return (
                     <div
                       key={ver.id}
-                      className={`p-2 rounded border text-xs flex items-center justify-between gap-2 ${
-                        isActive
-                          ? 'border-cyan-800/70 bg-cyan-950/25 text-cyan-100'
-                          : 'border-slate-800 bg-[#111822] text-slate-300'
-                      }`}
+                      className="py-2 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-mono font-semibold truncate">{ver.label}</div>
-                        <div className="text-[10px] text-slate-500 font-mono">
-                          {ver.nodes.length} simpul · {ver.created_at.slice(0, 16)}
+                        <div className={`font-medium truncate ${isActive ? 'text-cyan-300' : 'text-slate-200'}`}>
+                          {ver.label}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {ver.nodes.length} langkah · {formatTimestamp(ver.created_at)}
                         </div>
                       </div>
                       <button
@@ -894,9 +973,9 @@ function DesignCanvasInner({
                             text: `Memuat salinan draf dari versi ${ver.label}.`,
                           });
                         }}
-                        className="px-2 py-1 text-[11px] rounded border border-slate-700 hover:bg-slate-800 shrink-0"
+                        className="px-2 py-1 text-[11px] rounded border border-slate-700 text-slate-300 hover:bg-slate-800 shrink-0"
                       >
-                        Salin ke Draf
+                        Muat
                       </button>
                     </div>
                   );
@@ -925,25 +1004,23 @@ function DesignCanvasInner({
             </div>
 
             <div className="p-5 space-y-5 max-h-[75vh] overflow-y-auto">
-              <div className="space-y-2.5">
+              <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-[#111822]">
                 {templates.map((tpl) => (
                   <div
                     key={tpl.id}
-                    className="p-3.5 rounded-lg border border-slate-800 bg-[#111822] flex items-center justify-between gap-4"
+                    className="p-3.5 flex items-center justify-between gap-4"
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-semibold text-slate-100">{tpl.name}</span>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded border border-slate-700 text-slate-400">
-                          {tpl.category}
-                        </span>
+                        <span className="text-[11px] text-slate-400">{tpl.category}</span>
                       </div>
                       <p className="text-xs text-slate-400 mt-1">{tpl.description}</p>
                     </div>
                     <button
                       type="button"
                       onClick={() => handleApplyTemplate(tpl)}
-                      className="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white shrink-0"
+                      className="px-3 py-1.5 rounded-md bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white shrink-0"
                     >
                       Terapkan
                     </button>
@@ -964,13 +1041,13 @@ function DesignCanvasInner({
                     value={newTemplateName}
                     onChange={(e) => setNewTemplateName(e.target.value)}
                     placeholder="Nama templat..."
-                    className="bg-[#141D28] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                    className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
                   />
                   <input
                     value={newTemplateCategory}
                     onChange={(e) => setNewTemplateCategory(e.target.value)}
                     placeholder="Kategori..."
-                    className="bg-[#141D28] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                    className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
                   />
                 </div>
                 <div className="flex gap-2">
@@ -978,11 +1055,11 @@ function DesignCanvasInner({
                     value={newTemplateDesc}
                     onChange={(e) => setNewTemplateDesc(e.target.value)}
                     placeholder="Deskripsi singkat..."
-                    className="flex-1 bg-[#141D28] border border-slate-800 rounded px-2.5 py-1.5 text-xs text-slate-100"
+                    className="flex-1 bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100"
                   />
                   <button
                     type="submit"
-                    className="px-3 py-1.5 rounded border border-teal-700 bg-teal-950/40 text-xs font-semibold text-teal-200 hover:bg-teal-900/50"
+                    className="px-3 py-1.5 rounded-md border border-slate-700 bg-[#141D28] text-xs font-semibold text-slate-200 hover:text-white"
                   >
                     Simpan Templat
                   </button>

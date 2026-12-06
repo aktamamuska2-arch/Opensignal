@@ -1,6 +1,6 @@
 'use client';
 
-import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { Handle, Position, useViewport, type NodeProps } from '@xyflow/react';
 import {
   Bot,
   Cpu,
@@ -12,60 +12,80 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { NODE_LIBRARY_MAP } from '@/lib/opensignal/node-library';
+import { AGENT_IDENTITIES } from '@/lib/opensignal/labels';
 import { ExecutionStateIndicator } from './StatusBadge';
 import type { WorkflowNodeData } from '@/lib/opensignal/types';
+
+function NodeRoleIcon({
+  data,
+  accentHex,
+}: {
+  data: WorkflowNodeData;
+  accentHex: string;
+}) {
+  const style = { color: accentHex };
+  if (data.agentRole === 'recon') return <Search className="w-4 h-4 shrink-0" style={style} />;
+  if (data.agentRole === 'analyst') return <Bot className="w-4 h-4 shrink-0" style={style} />;
+  if (data.agentRole === 'auditor') return <ShieldCheck className="w-4 h-4 shrink-0" style={style} />;
+  if (data.category === 'acquisition') return <Globe className="w-4 h-4 shrink-0" style={style} />;
+  if (data.category === 'processing') return <Cpu className="w-4 h-4 shrink-0" style={style} />;
+  if (data.category === 'storage') return <HardDrive className="w-4 h-4 shrink-0" style={style} />;
+  if (data.nodeType === 'acq_vuln') return <ShieldAlert className="w-4 h-4 shrink-0" style={style} />;
+  return <Database className="w-4 h-4 shrink-0" style={style} />;
+}
 
 export function OsintCustomNode({
   data,
   selected,
 }: NodeProps & { data: WorkflowNodeData }) {
+  const { zoom } = useViewport();
+  const isCompactZoom = zoom < 0.65;
+
   const meta = NODE_LIBRARY_MAP.get(data.nodeType);
   const inputPorts = meta?.inputPorts ?? [{ id: 'in', label: 'Masukan', dataType: 'any' }];
   const outputPorts = meta?.outputPorts ?? [];
 
+  const agentIdentity = data.agentRole ? AGENT_IDENTITIES[data.agentRole] : null;
+
   const categoryColor: Record<string, string> = {
-    acquisition: 'text-cyan-400',
-    processing: 'text-sky-400',
-    intelligence: 'text-teal-400',
-    storage: 'text-slate-300',
+    acquisition: '#14B8A6',
+    processing: '#38BDF8',
+    intelligence: '#A78BFA',
+    storage: '#94A3B8',
   };
+
+  const accentHex = agentIdentity?.hex ?? categoryColor[data.category] ?? '#06B6D4';
 
   const categoryLabel: Record<string, string> = {
     acquisition: 'Akuisisi',
     processing: 'Pemrosesan',
-    intelligence: 'Intelijen',
+    intelligence: agentIdentity ? agentIdentity.shortName : 'Intelijen',
     storage: 'Penyimpanan',
   };
 
-  const Icon =
-    data.agentRole === 'recon'
-      ? Search
-      : data.agentRole === 'analyst'
-        ? Bot
-        : data.agentRole === 'auditor'
-          ? ShieldCheck
-          : data.category === 'acquisition'
-            ? Globe
-            : data.category === 'processing'
-              ? Cpu
-              : data.category === 'storage'
-                ? HardDrive
-                : data.nodeType === 'acq_vuln'
-                  ? ShieldAlert
-                  : Database;
-
   const isRunning = data.status === 'RUNNING';
   const borderClass = selected
-    ? 'border-cyan-400 bg-[#151E2A]'
+    ? 'border-cyan-400 bg-[#151F2B]'
     : isRunning
-      ? 'border-cyan-500/80 bg-[#131B26]'
+      ? 'border-cyan-500/80 bg-[#131C28]'
       : data.status === 'FAILED'
-        ? 'border-rose-500/60 bg-[#16141B]'
-        : 'border-slate-800 bg-[#111822] hover:border-slate-700';
+        ? 'border-rose-500/70 bg-[#171219]'
+        : 'border-slate-800 bg-[#101721] hover:border-slate-700';
+
+  const statusBarHex =
+    data.status === 'COMPLETED' || data.status === 'CACHED'
+      ? '#10B981'
+      : data.status === 'RUNNING'
+        ? '#06B6D4'
+        : data.status === 'FAILED'
+          ? '#F43F5E'
+          : data.status === 'AWAITING_APPROVAL' || data.status === 'PARTIALLY_COMPLETED'
+            ? '#F59E0B'
+            : '#334155';
 
   return (
     <div
-      className={`w-[260px] rounded-lg border transition-colors ${borderClass}`}
+      className={`w-[228px] rounded-lg border transition-colors ${borderClass}`}
       data-testid={`workflow-node-${data.nodeType}`}
     >
       {inputPorts.map((port, idx) => (
@@ -82,42 +102,57 @@ export function OsintCustomNode({
         />
       ))}
 
-      <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Icon className={`w-4 h-4 shrink-0 ${categoryColor[data.category] || 'text-cyan-400'}`} />
-          <span className="text-[11px] font-medium text-slate-400 truncate">
-            {categoryLabel[data.category] || data.category}
-          </span>
+      {isCompactZoom ? (
+        <div className="p-3 space-y-2">
+          <div className="flex items-center gap-2">
+            <NodeRoleIcon data={data} accentHex={accentHex} />
+            <span className="text-sm font-semibold text-slate-100 truncate">{data.label}</span>
+          </div>
+          <div
+            className="h-1 w-full rounded-full"
+            style={{ backgroundColor: statusBarHex }}
+          />
         </div>
-        <ExecutionStateIndicator state={data.status} compact />
-      </div>
+      ) : (
+        <>
+          <div className="px-3 py-2 border-b border-slate-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <NodeRoleIcon data={data} accentHex={accentHex} />
+              <span className="text-[11px] font-medium text-slate-400 truncate">
+                {categoryLabel[data.category] || data.category}
+              </span>
+            </div>
+            <ExecutionStateIndicator state={data.status} compact />
+          </div>
 
-      <div className="px-3 py-2.5 space-y-1.5">
-        <div className="text-sm font-semibold text-slate-100 leading-snug truncate">
-          {data.label}
-        </div>
+          <div className="px-3 py-2.5 space-y-1.5">
+            <div className="text-[13px] font-semibold text-slate-100 leading-snug truncate">
+              {data.label}
+            </div>
 
-        {data.provenanceSource && (
-          <div className="text-[11px] font-mono text-slate-400 truncate">
-            {data.provenanceSource}
-            {data.executionMs !== undefined ? ` · ${data.executionMs}ms` : ''}
-          </div>
-        )}
+            {data.provenanceSource && (
+              <div className="text-[11px] text-slate-400 truncate tabular-nums">
+                {data.provenanceSource}
+                {data.executionMs !== undefined ? ` · ${data.executionMs} ms` : ''}
+              </div>
+            )}
 
-        {data.lastError ? (
-          <div className="text-[11px] text-rose-300 bg-rose-950/40 border border-rose-900/50 rounded px-2 py-1 line-clamp-2">
-            {data.lastError}
+            {data.lastError ? (
+              <div className="text-[11px] text-rose-300 line-clamp-2 pt-0.5">
+                {data.lastError}
+              </div>
+            ) : data.lastOutputPreview ? (
+              <div className="text-[11px] text-slate-300 line-clamp-2 pt-0.5">
+                {data.lastOutputPreview}
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-500 line-clamp-1">
+                {meta?.description || 'Siap dieksekusi'}
+              </div>
+            )}
           </div>
-        ) : data.lastOutputPreview ? (
-          <div className="text-[11px] text-slate-300 bg-[#0B1017] border border-slate-800/80 rounded px-2 py-1 line-clamp-2">
-            {data.lastOutputPreview}
-          </div>
-        ) : (
-          <div className="text-[11px] text-slate-500 line-clamp-1">
-            {meta?.description || 'Siap dieksekusi'}
-          </div>
-        )}
-      </div>
+        </>
+      )}
 
       {outputPorts.map((port, idx) => (
         <Handle
@@ -128,7 +163,7 @@ export function OsintCustomNode({
           title={`${port.label} (${port.dataType})`}
           style={{
             top: `${Math.round(((idx + 1) / (outputPorts.length + 1)) * 100)}%`,
-            background: '#14B8A6',
+            background: accentHex,
           }}
         />
       ))}

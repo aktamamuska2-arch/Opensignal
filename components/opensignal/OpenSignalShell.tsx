@@ -4,30 +4,28 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Bot,
-  Compass,
   Database,
-  FileCheck2,
   FileText,
   History,
   LogOut,
   Network,
   PlugZap,
+  Plus,
+  Search,
   Settings,
   UserCheck,
   Workflow,
 } from 'lucide-react';
 import { AuthGate, AuthProvider, useAuth } from './AuthContext';
 import { WorkflowWorkspace } from './WorkflowWorkspace';
-import { KnowledgeGraphView } from './KnowledgeGraphView';
-import {
-  IntelligenceOverviewView,
-  InvestigationHistoryView,
-} from './OverviewAndHistoryViews';
+import { IntelligenceWorkstationView } from './IntelligenceWorkstationView';
+import { InvestigationHistoryView } from './OverviewAndHistoryViews';
 import { EvidenceExplorerView } from './EvidenceExplorerView';
 import { ConnectorManagerView } from './ConnectorManagerView';
 import { AgentControlCenterView } from './AgentControlCenterView';
 import { AnalyticsView, IntelligenceReportView } from './AnalyticsAndReportViews';
 import { SettingsView } from './SettingsView';
+import { CommandPaletteModal, NewInvestigationModal } from './CommandPaletteModal';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type { DeterministicAnalyticsSummary } from '@/lib/opensignal/analytics';
 import type {
@@ -37,29 +35,44 @@ import type {
 } from '@/lib/opensignal/types';
 
 export type WorkspacePageId =
-  | 'overview'
   | 'workspace'
-  | 'graph'
+  | 'workflow'
   | 'evidence'
-  | 'connectors'
-  | 'agents'
   | 'analytics'
   | 'reports'
+  | 'connectors'
+  | 'agents'
   | 'history'
   | 'settings';
 
+export function normalizePageId(raw?: string | null): WorkspacePageId {
+  if (!raw || raw === 'overview' || raw === 'graph') return 'workspace';
+  const valid: WorkspacePageId[] = [
+    'workspace',
+    'workflow',
+    'evidence',
+    'analytics',
+    'reports',
+    'connectors',
+    'agents',
+    'history',
+    'settings',
+  ];
+  return valid.includes(raw as WorkspacePageId) ? (raw as WorkspacePageId) : 'workspace';
+}
+
 export function OpenSignalShell({
-  initialPage = 'overview',
+  initialPage = 'workspace',
   initialConnectors,
 }: {
-  initialPage?: WorkspacePageId;
+  initialPage?: WorkspacePageId | 'overview' | 'graph';
   initialConnectors: ConnectorDefinition[];
 }) {
   return (
     <AuthProvider>
       <AuthGate>
         <AuthenticatedWorkstation
-          initialPage={initialPage}
+          initialPage={normalizePageId(initialPage)}
           initialConnectors={initialConnectors}
         />
       </AuthGate>
@@ -86,6 +99,12 @@ function AuthenticatedWorkstation({
   }>({ sharedKeyFallbackEnabled: true, maxOrchestratorRounds: 3 });
   const [loadingBundle, setLoadingBundle] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [newInvOpen, setNewInvOpen] = useState(false);
+  const [focusEntityId, setFocusEntityId] = useState<string | null>(null);
+  const [focusClaimId, setFocusClaimId] = useState<string | null>(null);
+  const [focusEvidenceId, setFocusEvidenceId] = useState<string | null>(null);
 
   const loadInvestigation = useCallback(
     async (id: string) => {
@@ -179,6 +198,18 @@ function AuthenticatedWorkstation({
     };
   }, [authFetch]);
 
+  // Global Cmd+K / Ctrl+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const activeInvestigationId = bundle?.investigation.id;
   const refreshActiveBundle = useCallback(async () => {
     if (!activeInvestigationId) return;
@@ -203,7 +234,7 @@ function AuthenticatedWorkstation({
     }
     const created = await res.json();
     await loadInvestigation(created.investigation.id);
-    setActivePage('workspace');
+    setActivePage('workflow');
   };
 
   const handleDeleteInvestigation = async (id: string) => {
@@ -218,25 +249,35 @@ function AuthenticatedWorkstation({
     }
   };
 
-  const navItems: Array<{ id: WorkspacePageId; label: string; Icon: typeof Compass }> = [
-    { id: 'overview', label: 'Ringkasan', Icon: Compass },
-    { id: 'workspace', label: 'Kanvas Kerja', Icon: Workflow },
-    { id: 'graph', label: 'Graf Pengetahuan', Icon: Network },
-    { id: 'evidence', label: 'Penjelajah Bukti', Icon: Database },
-    { id: 'connectors', label: 'Konektor Sumber', Icon: PlugZap },
-    { id: 'agents', label: 'Pusat 3 Agen', Icon: Bot },
-    { id: 'analytics', label: 'Analitik', Icon: BarChart3 },
-    { id: 'reports', label: 'Laporan', Icon: FileText },
-    { id: 'history', label: 'Riwayat', Icon: History },
-    { id: 'settings', label: 'Pengaturan', Icon: Settings },
+  const navGroups: Array<{
+    label: string;
+    items: Array<{ id: WorkspacePageId; label: string; Icon: typeof Network }>;
+  }> = [
+    {
+      label: 'Investigasi',
+      items: [
+        { id: 'workspace', label: 'Ruang Kerja Graf', Icon: Network },
+        { id: 'workflow', label: 'Alur Kerja', Icon: Workflow },
+        { id: 'evidence', label: 'Bukti & Klaim', Icon: Database },
+        { id: 'analytics', label: 'Analitik', Icon: BarChart3 },
+        { id: 'reports', label: 'Laporan', Icon: FileText },
+      ],
+    },
+    {
+      label: 'Sistem',
+      items: [
+        { id: 'connectors', label: 'Sumber Data', Icon: PlugZap },
+        { id: 'agents', label: '3 Agen Groq', Icon: Bot },
+        { id: 'history', label: 'Riwayat', Icon: History },
+        { id: 'settings', label: 'Pengaturan', Icon: Settings },
+      ],
+    },
   ];
-
-  const connectedAgentsCount = agents.filter((a) => a.configured).length;
 
   if (!bundle || !analytics) {
     return (
       <div className="h-screen w-screen flex flex-col items-center justify-center bg-[#090D12] text-slate-200 gap-3 p-4">
-        <div className="text-sm font-semibold text-cyan-300 font-mono">
+        <div className="text-sm font-medium text-slate-200">
           {loadingBundle
             ? 'Memuat ruang kerja investigasi OpenSignal...'
             : loadError || 'Belum ada investigasi aktif.'}
@@ -245,7 +286,7 @@ function AuthenticatedWorkstation({
           <button
             type="button"
             onClick={() => logout()}
-            className="px-3 py-1.5 rounded border border-slate-700 bg-[#141D28] text-xs text-slate-300 hover:text-white"
+            className="px-3 py-1.5 rounded-md border border-slate-700 bg-[#141D28] text-xs text-slate-300 hover:text-white"
           >
             Keluar Sesi
           </button>
@@ -256,64 +297,62 @@ function AuthenticatedWorkstation({
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#090D12] text-slate-100 overflow-hidden">
-      {/* Top Workstation Header */}
+      {/* Strict 3-Zone Top Bar: Brand + Selector | Cmd+K Search | Primary CTA + Account */}
       <header className="h-12 px-4 border-b border-slate-800 bg-[#0D131C] flex items-center justify-between gap-4 shrink-0 no-print">
-        <div className="flex items-center gap-6 min-w-0">
+        <div className="flex items-center gap-4 min-w-0">
           <button
             type="button"
-            onClick={() => setActivePage('overview')}
+            onClick={() => setActivePage('workspace')}
             className="text-base font-bold tracking-tight text-slate-100 hover:text-cyan-300 whitespace-nowrap shrink-0"
           >
             OpenSignal
           </button>
 
-          <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400 min-w-0">
-            <span className="whitespace-nowrap">Investigasi:</span>
-            <select
-              aria-label="Pilih Investigasi Aktif"
-              value={bundle.investigation.id}
-              onChange={(e) => loadInvestigation(e.target.value)}
-              className="bg-[#141D28] border border-slate-800 rounded px-2.5 py-1 text-xs text-slate-100 max-w-[260px] truncate focus:outline-none focus:border-cyan-500"
-            >
-              {investigations.map((inv) => (
-                <option key={inv.id} value={inv.id}>
-                  {inv.title}
-                </option>
-              ))}
-            </select>
-            {loadingBundle && (
-              <span className="text-[11px] font-mono text-cyan-400 whitespace-nowrap">
-                Memuat...
-              </span>
-            )}
-          </div>
+          <select
+            aria-label="Pilih Investigasi Aktif"
+            value={bundle.investigation.id}
+            onChange={(e) => loadInvestigation(e.target.value)}
+            className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100 max-w-[240px] truncate focus:outline-none focus:border-cyan-500"
+          >
+            {investigations.map((inv) => (
+              <option key={inv.id} value={inv.id}>
+                {inv.title}
+              </option>
+            ))}
+          </select>
+
+          {loadingBundle && (
+            <span className="text-xs text-cyan-400 whitespace-nowrap">Memuat...</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-3 shrink-0">
-          <button
-            type="button"
-            onClick={() => setActivePage('settings')}
-            className="hidden md:inline-flex items-center gap-1.5 text-xs text-slate-300 hover:text-cyan-300 whitespace-nowrap shrink-0"
-          >
-            <FileCheck2 className="w-3.5 h-3.5 text-teal-400" />
-            <span className="font-mono tabular-nums">
-              Groq API: {connectedAgentsCount}/3 Terpasang
-            </span>
-          </button>
+        <button
+          type="button"
+          onClick={() => setCommandOpen(true)}
+          className="hidden md:flex items-center justify-between gap-6 px-3 py-1.5 rounded-lg border border-slate-800 bg-[#111924] hover:border-slate-700 text-xs text-slate-400 w-72 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Search className="w-3.5 h-3.5 text-slate-500" />
+            <span>Cari entitas, klaim, halaman...</span>
+          </span>
+          <kbd className="text-[11px] font-mono text-slate-500">⌘K</kbd>
+        </button>
 
+        <div className="flex items-center gap-2.5 shrink-0">
           {actorId && (
-            <span className="hidden lg:inline-flex items-center gap-1.5 px-2 py-1 rounded border border-slate-800 bg-[#141D28] text-[11px] font-mono text-slate-300">
-              <UserCheck className="w-3 h-3 text-cyan-400" />
+            <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400">
+              <UserCheck className="w-3.5 h-3.5 text-slate-500" />
               <span>{actorId}</span>
             </span>
           )}
 
           <button
             type="button"
-            onClick={() => setActivePage('workspace')}
-            className="px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white whitespace-nowrap shrink-0"
+            onClick={() => setNewInvOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white whitespace-nowrap shrink-0"
           >
-            Ruang Kerja
+            <Plus className="w-3.5 h-3.5" />
+            <span>Investigasi Baru</span>
           </button>
 
           <button
@@ -330,47 +369,58 @@ function AuthenticatedWorkstation({
 
       {/* Main Navigation Rail + Active Page Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Left Navigation Rail */}
+        {/* Streamlined 2-Group Left Navigation Rail */}
         <nav
           aria-label="Navigasi Utama OpenSignal"
-          className="md:w-52 border-b md:border-b-0 md:border-r border-slate-800 bg-[#0C1118] flex md:flex-col gap-1 p-2 overflow-x-auto md:overflow-y-auto shrink-0 no-print"
+          className="md:w-52 border-b md:border-b-0 md:border-r border-slate-800 bg-[#0C1118] flex md:flex-col gap-3 p-2.5 overflow-x-auto md:overflow-y-auto shrink-0 no-print"
         >
-          {navItems.map((item) => {
-            const Icon = item.Icon;
-            const active = activePage === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setActivePage(item.id)}
-                className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  active
-                    ? 'bg-[#162231] text-cyan-300 border border-cyan-900/60'
-                    : 'text-slate-400 hover:text-slate-100 hover:bg-[#121923] border border-transparent'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+          {navGroups.map((group) => (
+            <div key={group.label} className="flex md:flex-col gap-1 shrink-0">
+              <div className="hidden md:block px-3 pt-1 pb-0.5 text-[11px] font-medium text-slate-500">
+                {group.label}
+              </div>
+              {group.items.map((item) => {
+                const Icon = item.Icon;
+                const active = activePage === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActivePage(item.id)}
+                    className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#162231] text-cyan-300 border border-cyan-900/60'
+                        : 'text-slate-400 hover:text-slate-100 hover:bg-[#121923] border border-transparent'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         {/* Active View Viewport */}
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090D12]">
-          {activePage === 'overview' && (
-            <IntelligenceOverviewView
+          {activePage === 'workspace' && (
+            <IntelligenceWorkstationView
+              key={`${bundle.investigation.id}:${focusEntityId || ''}:${focusClaimId || ''}`}
               bundle={bundle}
-              analytics={analytics}
               agents={agents}
-              onCreateInvestigation={handleCreateInvestigation}
-              onOpenWorkspace={() => setActivePage('workspace')}
-              onOpenAgentCenter={() => setActivePage('agents')}
-              onOpenSettings={() => setActivePage('settings')}
+              focusEntityId={focusEntityId}
+              focusClaimId={focusClaimId}
+              onOpenEvidence={(evId) => {
+                setFocusEvidenceId(evId || null);
+                setActivePage('evidence');
+              }}
+              onOpenWorkflow={() => setActivePage('workflow')}
+              onOpenAgents={() => setActivePage('agents')}
             />
           )}
 
-          {activePage === 'workspace' && (
+          {activePage === 'workflow' && (
             <WorkflowWorkspace
               key={bundle.investigation.id}
               bundle={bundle}
@@ -379,9 +429,23 @@ function AuthenticatedWorkstation({
             />
           )}
 
-          {activePage === 'graph' && <KnowledgeGraphView bundle={bundle} />}
-
-          {activePage === 'evidence' && <EvidenceExplorerView bundle={bundle} />}
+          {activePage === 'evidence' && (
+            <EvidenceExplorerView
+              key={`${bundle.investigation.id}:${focusEvidenceId || ''}`}
+              bundle={bundle}
+              initialEvidenceId={focusEvidenceId}
+              onFocusEntity={(entId) => {
+                setFocusEntityId(entId);
+                setFocusClaimId(null);
+                setActivePage('workspace');
+              }}
+              onFocusClaim={(claimId) => {
+                setFocusClaimId(claimId);
+                setFocusEntityId(null);
+                setActivePage('workspace');
+              }}
+            />
+          )}
 
           {activePage === 'connectors' && (
             <ConnectorManagerView
@@ -413,6 +477,7 @@ function AuthenticatedWorkstation({
                 setActivePage('workspace');
               }}
               onDelete={handleDeleteInvestigation}
+              onCreateNew={() => setNewInvOpen(true)}
             />
           )}
 
@@ -428,6 +493,31 @@ function AuthenticatedWorkstation({
           )}
         </main>
       </div>
+
+      {/* Cmd+K Command Palette & New Investigation Modal */}
+      <CommandPaletteModal
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        bundle={bundle}
+        onNavigate={(page) => setActivePage(page)}
+        onFocusEntity={(entId) => {
+          setFocusEntityId(entId);
+          setFocusClaimId(null);
+          setActivePage('workspace');
+        }}
+        onFocusClaim={(claimId) => {
+          setFocusClaimId(claimId);
+          setFocusEntityId(null);
+          setActivePage('workspace');
+        }}
+        onOpenNewInvestigation={() => setNewInvOpen(true)}
+      />
+
+      <NewInvestigationModal
+        open={newInvOpen}
+        onClose={() => setNewInvOpen(false)}
+        onCreateInvestigation={handleCreateInvestigation}
+      />
     </div>
   );
 }

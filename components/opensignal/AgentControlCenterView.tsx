@@ -1,9 +1,17 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { Bot, Pause, Play, Search, ShieldCheck, Square } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronRight,
+  Circle,
+  Loader2,
+  Pause,
+  Play,
+  Square,
+} from 'lucide-react';
 import { useAuth } from './AuthContext';
-import { ExecutionStateIndicator } from './StatusBadge';
+import { AgentCard } from './AgentCard';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type { AgentConfigStatus, AgentRole } from '@/lib/opensignal/types';
 
@@ -28,13 +36,13 @@ export function AgentControlCenterView({
   const [liveStatusMsg, setLiveStatusMsg] = useState<string | null>(null);
 
   const phases = [
-    { id: 1, title: 'Fase 1: Perencanaan Recon' },
-    { id: 2, title: 'Fase 2: Akuisisi Data' },
-    { id: 3, title: 'Fase 3: Normalisasi Bukti' },
-    { id: 4, title: 'Fase 4: Analisis Analyst' },
-    { id: 5, title: 'Fase 5: Audit Independen' },
-    { id: 6, title: 'Fase 6: Celah (Maks 3 Putaran)' },
-    { id: 7, title: 'Fase 7: Laporan Intelijen' },
+    { id: 1, title: 'Perencanaan Recon' },
+    { id: 2, title: 'Akuisisi Data' },
+    { id: 3, title: 'Normalisasi Bukti' },
+    { id: 4, title: 'Analisis Analyst' },
+    { id: 5, title: 'Audit Independen' },
+    { id: 6, title: 'Tindak Lanjut Celah' },
+    { id: 7, title: 'Laporan Intelijen' },
   ];
 
   const { agentRuns } = bundle;
@@ -55,10 +63,24 @@ export function AgentControlCenterView({
     return map;
   }, [agentRuns]);
 
+  const uniqueModelsCount = useMemo(
+    () => new Set(agents.map((a) => a.model)).size,
+    [agents]
+  );
+
+  // Infer completed phase count from existing agent runs when idle
+  const inferredCompletedCount = useMemo(() => {
+    if (activePhase) return activePhase.phase - 1;
+    if (latestRunByRole.auditor?.execution_status === 'COMPLETED') return 7;
+    if (latestRunByRole.analyst?.execution_status === 'COMPLETED') return 4;
+    if (latestRunByRole.recon?.execution_status === 'COMPLETED') return 2;
+    return 0;
+  }, [activePhase, latestRunByRole]);
+
   const handleRunOrchestrator = async () => {
     setRunning(true);
     setPaused(false);
-    setLiveStatusMsg('Memulai orkestrasi multi-agen 7 fase...');
+    setLiveStatusMsg('Memulai orkestrasi 7 fase...');
     try {
       const res = await authFetch(`/api/investigations/${bundle.investigation.id}/run`, {
         method: 'POST',
@@ -122,11 +144,12 @@ export function AgentControlCenterView({
     <div className="p-6 max-w-7xl mx-auto space-y-6 h-full overflow-y-auto">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">
-            Pusat Kontrol 3 Agen AI Groq
-          </h1>
+          <h1 className="text-xl font-bold text-slate-100">Pusat Kontrol 3 Agen Groq</h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Pemantauan simultan Agen Recon, Agen Analyst, dan Agen Auditor dengan orkestrator 7 fase terikat batas putaran.
+            Orkestrator 7 fase terikat batas putaran yang memisahkan perencanaan, analisis bukti, dan audit independen.
+            {uniqueModelsCount === 1 && agents[0]
+              ? ` Saat ini ketiga agen memakai model ${agents[0].model} (dapat dibedakan di Pengaturan).`
+              : ''}
           </p>
         </div>
 
@@ -135,21 +158,16 @@ export function AgentControlCenterView({
           onClick={onNavigateSettings}
           className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
         >
-          Konfigurasi 3 API Groq
+          Konfigurasi Model &amp; Kunci
         </button>
       </div>
 
-      {/* 7-Phase Orchestrator Panel */}
+      {/* Living Connected 7-Phase Pipeline */}
       <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-100">
-              Orkestrator Multi-Agen 7 Fase
-            </h2>
-            <p className="text-xs text-slate-400">
-              Recon merencanakan → Backend mengeksekusi konektor → Normalisasi → Analyst menafsirkan → Auditor menguji silang → Celah (maks 3 putaran) → Laporan.
-            </p>
-          </div>
+          <h2 className="text-sm font-semibold text-slate-100">
+            Pipeline Orkestrasi 7 Fase
+          </h2>
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -158,7 +176,7 @@ export function AgentControlCenterView({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-40"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>{running ? 'Orkestrasi Berjalan...' : 'Jalankan Orkestrasi 7-Fase'}</span>
+              <span>{running ? 'Orkestrasi berjalan...' : 'Jalankan Orkestrasi'}</span>
             </button>
             {running && (
               <>
@@ -191,134 +209,57 @@ export function AgentControlCenterView({
           className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
         />
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
-          {phases.map((p) => {
-            const isCurrent = activePhase?.phase === p.id;
-            const isDone = activePhase ? activePhase.phase > p.id : false;
+        {/* Connected phase flow with status icons and arrows */}
+        <div className="flex flex-wrap items-center gap-1.5 pb-1">
+          {phases.map((p, idx) => {
+            const isCurrent = running && activePhase?.phase === p.id;
+            const isDone = p.id <= inferredCompletedCount;
             return (
-              <div
-                key={p.id}
-                className={`px-2.5 py-2 rounded border text-[11px] ${
-                  isCurrent
-                    ? 'border-cyan-500 bg-cyan-950/40 text-cyan-200 font-semibold'
-                    : isDone
-                      ? 'border-teal-800/70 bg-teal-950/20 text-teal-300'
-                      : 'border-slate-800 bg-[#0B1017] text-slate-400'
-                }`}
-              >
-                {p.title}
-              </div>
+              <React.Fragment key={p.id}>
+                <div
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] whitespace-nowrap shrink-0 transition-colors ${
+                    isCurrent
+                      ? 'border-cyan-500 bg-cyan-950/35 text-cyan-200 font-semibold'
+                      : isDone
+                        ? 'border-emerald-800/70 bg-emerald-950/20 text-emerald-300'
+                        : 'border-slate-800 bg-[#0B1017] text-slate-400'
+                  }`}
+                >
+                  {isCurrent ? (
+                    <Loader2 className="w-3.5 h-3.5 text-cyan-400 animate-spin shrink-0" />
+                  ) : isDone ? (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <Circle className="w-3 h-3 text-slate-600 shrink-0" />
+                  )}
+                  <span>
+                    {p.id}. {p.title}
+                  </span>
+                </div>
+                {idx < phases.length - 1 && (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                )}
+              </React.Fragment>
             );
           })}
         </div>
 
         {liveStatusMsg && (
-          <div className="text-xs font-mono text-cyan-300">{liveStatusMsg}</div>
+          <div className="text-xs text-cyan-300">{liveStatusMsg}</div>
         )}
       </div>
 
-      {/* Simultaneous 3 Agent Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {agents.map((ag) => {
-          const latest = latestRunByRole[ag.role];
-          const Icon =
-            ag.role === 'recon'
-              ? Search
-              : ag.role === 'analyst'
-                ? Bot
-                : ShieldCheck;
-
-          const toolScope =
-            ag.role === 'recon'
-              ? 'Izin: Pilih konektor & kueri terarah (backend-validated)'
-              : ag.role === 'analyst'
-                ? 'Izin: Baca bukti ternormalisasi saja (tanpa internet)'
-                : 'Izin: Audit klaim vs bukti mentah & minta tindak lanjut ke Orkestrator';
-
-          return (
-            <div
-              key={ag.role}
-              className="bg-[#101721] border border-slate-800 rounded-xl p-5 flex flex-col justify-between space-y-4"
-            >
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="p-2 rounded-lg bg-[#16202D] text-cyan-400">
-                      <Icon className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <div className="text-sm font-semibold text-slate-100">
-                        {ag.label}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-400">
-                        {ag.model}
-                      </div>
-                    </div>
-                  </div>
-                  <span
-                    className={`text-[11px] font-mono ${
-                      ag.connectionStatus === 'CONNECTED'
-                        ? 'text-teal-400'
-                        : ag.connectionStatus === 'MISSING'
-                          ? 'text-amber-400'
-                          : ag.connectionStatus === 'INVALID'
-                            ? 'text-rose-400'
-                            : 'text-sky-400'
-                    }`}
-                  >
-                    {ag.connectionStatus}
-                  </span>
-                </div>
-
-                <p className="text-xs text-slate-300 leading-relaxed">
-                  {ag.responsibility}
-                </p>
-
-                <div className="text-[11px] font-mono text-cyan-300/90 bg-[#0A0F15] border border-slate-800 rounded px-2.5 py-1.5">
-                  {toolScope}
-                </div>
-
-                <div className="border border-slate-800 rounded bg-[#0B1017] p-3 space-y-1.5 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Status Eksekusi Terakhir</span>
-                    <ExecutionStateIndicator
-                      state={latest?.execution_status || 'IDLE'}
-                    />
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Konsumsi Token Sesi</span>
-                    <span className="font-mono tabular-nums text-slate-200">
-                      {tokenTotalsByRole[ag.role]} token
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Tugas / Keluaran</span>
-                    <span className="text-slate-200 truncate max-w-[170px]">
-                      {latest?.output_reference || '-'}
-                    </span>
-                  </div>
-                </div>
-
-                {latest?.error_message && (
-                  <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded p-2.5">
-                    {latest.error_message}
-                  </div>
-                )}
-
-                {latest?.output_json && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-medium text-slate-400">
-                      Cuplikan Output Terstruktur
-                    </div>
-                    <pre className="text-[10px] font-mono text-slate-300 bg-[#090D12] border border-slate-800 rounded p-2.5 max-h-36 overflow-auto">
-                      {JSON.stringify(latest.output_json, null, 2)}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })}
+      {/* 3 Distinct Agent Cards */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+        {agents.map((ag) => (
+          <AgentCard
+            key={ag.role}
+            variant="summary"
+            agent={ag}
+            latestRun={latestRunByRole[ag.role]}
+            sessionTokens={tokenTotalsByRole[ag.role]}
+          />
+        ))}
       </div>
     </div>
   );

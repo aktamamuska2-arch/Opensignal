@@ -103,18 +103,25 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       .get() as { cnt: number };
     if (countRow.cnt === 0) {
       const bundle = buildDemoInvestigationBundle();
-      this.createInvestigation({
-        ...bundle.investigation,
-        owner_id: 'default-analyst',
-      });
-      for (const doc of bundle.documents) this.insertDocument(doc);
-      for (const ev of bundle.evidence) this.insertEvidence(ev);
-      for (const ent of bundle.entities) this.upsertEntity(ent);
-      for (const rel of bundle.relationships) this.upsertRelationship(rel);
-      for (const cl of bundle.claims) this.upsertClaim(cl);
-      for (const ar of bundle.agentRuns) this.insertAgentRun(ar);
-      for (const cr of bundle.connectorRuns) this.insertConnectorRun(cr);
-      for (const lg of bundle.logs) this.insertLog(lg);
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.createInvestigation({
+          ...bundle.investigation,
+          owner_id: 'default-analyst',
+        });
+        for (const doc of bundle.documents) this.insertDocument(doc);
+        for (const ev of bundle.evidence) this.insertEvidence(ev);
+        for (const ent of bundle.entities) this.upsertEntity(ent);
+        for (const rel of bundle.relationships) this.upsertRelationship(rel);
+        for (const cl of bundle.claims) this.upsertClaim(cl);
+        for (const ar of bundle.agentRuns) this.insertAgentRun(ar);
+        for (const cr of bundle.connectorRuns) this.insertConnectorRun(cr);
+        for (const lg of bundle.logs) this.insertLog(lg);
+        this.db.exec('COMMIT');
+      } catch (err) {
+        this.db.exec('ROLLBACK');
+        throw err;
+      }
     }
 
     // Backfill v1 immutable workflow version for any investigation missing versions

@@ -26,14 +26,14 @@ export function WorkflowWorkspace({
   return (
     <div className="h-full flex flex-col bg-[#090D12] overflow-hidden">
       {/* Dual Canvas + Replay Sub-Navigation */}
-      <div className="h-10 px-3 border-b border-slate-800 bg-[#0B1017] flex items-center justify-between shrink-0">
+      <div className="h-10 px-4 border-b border-slate-800 bg-[#0B1017] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setSubTab('design')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
               subTab === 'design'
-                ? 'bg-[#172333] text-cyan-300 border border-cyan-900/70'
+                ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
@@ -44,22 +44,22 @@ export function WorkflowWorkspace({
           <button
             type="button"
             onClick={() => setSubTab('live')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
               subTab === 'live'
-                ? 'bg-[#172333] text-teal-300 border border-teal-900/70'
+                ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>Investigasi Langsung</span>
+            <span>Eksekusi Langsung</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSubTab('replay')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
               subTab === 'replay'
-                ? 'bg-[#172333] text-amber-300 border border-amber-900/70'
+                ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
@@ -68,11 +68,11 @@ export function WorkflowWorkspace({
           </button>
         </div>
 
-        <div className="hidden md:flex items-center gap-3 text-[11px] font-mono text-slate-400">
-          <span>Versi: {(bundle.versions ?? []).length}</span>
-          <span>Run: {(bundle.runs ?? []).length}</span>
+        <div className="hidden md:flex items-center gap-4 text-xs text-slate-400 tabular-nums">
+          <span>{(bundle.versions ?? []).length} versi</span>
+          <span>{(bundle.runs ?? []).length} eksekusi</span>
           <span>
-            Proposal: {(bundle.proposals ?? []).filter((p) => p.status === 'PENDING').length} pending
+            {(bundle.proposals ?? []).filter((p) => p.status === 'PENDING').length} usulan tertunda
           </span>
         </div>
       </div>

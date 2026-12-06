@@ -9,10 +9,10 @@ export default async function HomePage({
   searchParams: Promise<{ view?: string; autostart?: string }>;
 }) {
   const sp = await searchParams;
-  const initialPage: WorkspacePageId =
-    sp.view === 'workspace' || sp.autostart === '1'
-      ? 'workspace'
-      : (sp.view as WorkspacePageId) || 'overview';
+  const initialPage =
+    sp.autostart === '1'
+      ? 'workflow'
+      : ((sp.view || 'workspace') as WorkspacePageId | 'overview' | 'graph');
 
   return (
     <OpenSignalShell

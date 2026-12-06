@@ -210,16 +210,30 @@ export function computeAutoLayout(
     columns.set(col, list);
   }
 
-  const xGap = 310;
-  const yGap = 140;
+  const xGap = 304;
+  const yGap = 152;
+  const maxColsPerRow = 3;
   const positioned = new Map<string, { x: number; y: number }>();
+
+  // Measure height of Row 1 so Row 2 starts below any parallel nodes
+  let row1MaxNodes = 1;
+  for (const [col, list] of columns.entries()) {
+    if (col < maxColsPerRow) {
+      row1MaxNodes = Math.max(row1MaxNodes, list.length);
+    }
+  }
+  const row2BaseY = 48 + row1MaxNodes * yGap + 44;
 
   for (const [col, list] of columns.entries()) {
     list.sort((a, b) => a.position.y - b.position.y);
+    const rowIdx = Math.floor(col / maxColsPerRow);
+    const colInRow = col % maxColsPerRow;
+    const baseY = rowIdx === 0 ? 48 : row2BaseY + (rowIdx - 1) * (yGap * 2);
+
     list.forEach((node, idx) => {
       positioned.set(node.id, {
-        x: 60 + col * xGap,
-        y: 60 + idx * yGap,
+        x: 40 + colInRow * xGap,
+        y: baseY + idx * yGap,
       });
     });
   }

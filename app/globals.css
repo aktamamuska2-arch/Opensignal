@@ -8,13 +8,45 @@
 
 :root {
   color-scheme: dark;
+
+  /* 60-30-10 Neutral Surface & Text Hierarchy */
   --os-bg: #090d12;
-  --os-surface: #0f151e;
-  --os-elevated: #151d29;
+  --os-surface: #0e141c;
+  --os-elevated: #141c27;
   --os-border: #1e293b;
-  --os-accent: #06b6d4;
-  --os-teal: #14b8a6;
-  --os-amber: #d97706;
+  --os-border-subtle: #16202c;
+  --os-text-primary: #f1f5f9;
+  --os-text-secondary: #cbd5e1;
+  --os-text-muted: #94a3b8;
+
+  /* 10% Interaction Accent ONLY (focus, primary CTA, active controls) */
+  --os-interactive: #06b6d4;
+  --os-interactive-hover: #22d3ee;
+  --os-interactive-muted: rgba(6, 182, 212, 0.14);
+
+  /* System Semantics */
+  --os-status-ok: #10b981;
+  --os-status-run: #06b6d4;
+  --os-status-warn: #f59e0b;
+  --os-status-err: #f43f5e;
+  --os-status-idle: #64748b;
+
+  /* 3 Agent Identity Hues (consistent across canvas, claims, and logs) */
+  --os-agent-recon: #38bdf8;
+  --os-agent-analyst: #a78bfa;
+  --os-agent-auditor: #f59e0b;
+
+  /* Entity Type Palette (distinct hues — never reusing same hue for IP vs ASN) */
+  --os-ent-domain: #14b8a6;
+  --os-ent-ip: #3b82f6;
+  --os-ent-asn: #f97316;
+  --os-ent-cert: #eab308;
+  --os-ent-org: #a855f7;
+  --os-ent-vuln: #f43f5e;
+  --os-ent-pkg: #10b981;
+  --os-ent-doc: #6366f1;
+  --os-ent-loc: #84cc16;
+  --os-ent-event: #ec4899;
 }
 
 * {
@@ -26,33 +58,37 @@
   font-variant-numeric: tabular-nums;
 }
 
+.os-measure {
+  max-width: 72ch;
+}
+
 /* React Flow Dark Graphite Theme Overrides */
 .react-flow__background {
-  background-color: #090d12;
+  background-color: var(--os-bg);
 }
 
 .react-flow__controls {
-  background: #111822;
-  border: 1px solid #1e293b;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
   border-radius: 8px;
   box-shadow: none;
 }
 
 .react-flow__controls-button {
-  background: #111822;
-  border-bottom: 1px solid #1e293b;
-  fill: #94a3b8;
-  color: #94a3b8;
+  background: var(--os-surface);
+  border-bottom: 1px solid var(--os-border);
+  fill: var(--os-text-muted);
+  color: var(--os-text-muted);
 }
 
 .react-flow__controls-button:hover {
-  background: #1a2433;
-  fill: #e2e8f0;
+  background: var(--os-elevated);
+  fill: var(--os-text-primary);
 }
 
 .react-flow__minimap {
-  background: #0e141c;
-  border: 1px solid #1e293b;
+  background: var(--os-surface);
+  border: 1px solid var(--os-border);
   border-radius: 8px;
 }
 
@@ -61,10 +97,31 @@
 }
 
 .react-flow__handle {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 9999px;
-  border: 2px solid #090d12;
+  border: 2px solid var(--os-bg);
+}
+
+@keyframes os-node-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.os-node-enter {
+  animation: os-node-enter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-node-enter {
+    animation: none;
+  }
 }
 
 @media print {

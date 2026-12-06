@@ -27,10 +27,10 @@ function buildTemplateGraph(
         {
           id: 'n-recon',
           type: 'osintNode',
-          position: { x: 40, y: 120 },
+          position: { x: 40, y: 40 },
           data: {
             nodeType: 'intel_recon',
-            label: 'Agen 01: Recon Agent',
+            label: 'Agen Recon',
             category: 'intelligence',
             agentRole: 'recon',
             status: 'IDLE',
@@ -40,7 +40,7 @@ function buildTemplateGraph(
         {
           id: 'n-gdelt',
           type: 'osintNode',
-          position: { x: 350, y: 120 },
+          position: { x: 344, y: 40 },
           data: {
             nodeType: 'acq_gdelt',
             label: 'Pencarian GDELT',
@@ -53,7 +53,7 @@ function buildTemplateGraph(
         {
           id: 'n-norm',
           type: 'osintNode',
-          position: { x: 660, y: 120 },
+          position: { x: 648, y: 40 },
           data: {
             nodeType: 'proc_normalizer',
             label: 'Normalisasi Konten',
@@ -65,10 +65,10 @@ function buildTemplateGraph(
         {
           id: 'n-analyst',
           type: 'osintNode',
-          position: { x: 970, y: 120 },
+          position: { x: 344, y: 240 },
           data: {
             nodeType: 'intel_analyst',
-            label: 'Agen 02: Analyst Agent',
+            label: 'Agen Analyst',
             category: 'intelligence',
             agentRole: 'analyst',
             status: 'IDLE',
@@ -78,10 +78,10 @@ function buildTemplateGraph(
         {
           id: 'n-auditor',
           type: 'osintNode',
-          position: { x: 1280, y: 120 },
+          position: { x: 648, y: 240 },
           data: {
             nodeType: 'intel_auditor',
-            label: 'Agen 03: Auditor Agent',
+            label: 'Agen Auditor',
             category: 'intelligence',
             agentRole: 'auditor',
             status: 'IDLE',
@@ -104,7 +104,7 @@ function buildTemplateGraph(
         {
           id: 'n-pkg',
           type: 'osintNode',
-          position: { x: 40, y: 60 },
+          position: { x: 40, y: 40 },
           data: {
             nodeType: 'acq_package',
             label: 'Registri Paket (PyPI/npm)',
@@ -117,7 +117,7 @@ function buildTemplateGraph(
         {
           id: 'n-osv',
           type: 'osintNode',
-          position: { x: 40, y: 210 },
+          position: { x: 40, y: 196 },
           data: {
             nodeType: 'acq_vuln',
             label: 'Pencarian Kerentanan OSV',
@@ -130,7 +130,7 @@ function buildTemplateGraph(
         {
           id: 'n-norm',
           type: 'osintNode',
-          position: { x: 370, y: 130 },
+          position: { x: 344, y: 112 },
           data: {
             nodeType: 'proc_normalizer',
             label: 'Normalisasi Konten',
@@ -142,7 +142,7 @@ function buildTemplateGraph(
         {
           id: 'n-ner',
           type: 'osintNode',
-          position: { x: 680, y: 130 },
+          position: { x: 648, y: 112 },
           data: {
             nodeType: 'proc_entity_extract',
             label: 'Ekstraksi Entitas (NER)',
@@ -160,13 +160,13 @@ function buildTemplateGraph(
     };
   }
 
-  // Default: domain_infra
+  // Default: domain_infra (compact 2-row layout)
   return {
     nodes: [
       {
         id: 'n-dns',
         type: 'osintNode',
-        position: { x: 40, y: 50 },
+        position: { x: 40, y: 40 },
         data: {
           nodeType: 'acq_dns',
           label: 'Lookup DNS (DoH)',
@@ -179,7 +179,7 @@ function buildTemplateGraph(
       {
         id: 'n-wb',
         type: 'osintNode',
-        position: { x: 40, y: 210 },
+        position: { x: 40, y: 196 },
         data: {
           nodeType: 'acq_archive',
           label: 'Arsip Historis Wayback',
@@ -192,7 +192,7 @@ function buildTemplateGraph(
       {
         id: 'n-norm',
         type: 'osintNode',
-        position: { x: 360, y: 130 },
+        position: { x: 344, y: 112 },
         data: {
           nodeType: 'proc_normalizer',
           label: 'Normalisasi Konten',
@@ -204,7 +204,7 @@ function buildTemplateGraph(
       {
         id: 'n-ner',
         type: 'osintNode',
-        position: { x: 670, y: 50 },
+        position: { x: 648, y: 40 },
         data: {
           nodeType: 'proc_entity_extract',
           label: 'Ekstraksi Entitas (NER)',
@@ -216,10 +216,10 @@ function buildTemplateGraph(
       {
         id: 'n-analyst',
         type: 'osintNode',
-        position: { x: 670, y: 210 },
+        position: { x: 344, y: 340 },
         data: {
           nodeType: 'intel_analyst',
-          label: 'Agen 02: Analyst Agent',
+          label: 'Agen Analyst',
           category: 'intelligence',
           agentRole: 'analyst',
           status: 'IDLE',
@@ -229,10 +229,10 @@ function buildTemplateGraph(
       {
         id: 'n-auditor',
         type: 'osintNode',
-        position: { x: 980, y: 210 },
+        position: { x: 648, y: 340 },
         data: {
           nodeType: 'intel_auditor',
-          label: 'Agen 03: Auditor Agent',
+          label: 'Agen Auditor',
           category: 'intelligence',
           agentRole: 'auditor',
           status: 'IDLE',

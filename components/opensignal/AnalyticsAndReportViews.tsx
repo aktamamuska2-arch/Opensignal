@@ -5,6 +5,8 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
+  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -12,12 +14,32 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Download, GitMerge, MessageSquareQuote, Printer } from 'lucide-react';
+import { Download, GitMerge, MessageSquareQuote, Printer } from 'lucide-react';
 import { useAuth } from './AuthContext';
-import { EpistemicLabelText } from './StatusBadge';
+import { EpistemicLabelText, VerificationStatusText } from './StatusBadge';
 import { buildStructuredReport } from '@/lib/opensignal/report-builder';
+import {
+  EPISTEMIC_STATUS_LABELS,
+  formatRelationshipLabel,
+  formatTimestamp,
+  getEntityMeta,
+} from '@/lib/opensignal/labels';
 import type { DeterministicAnalyticsSummary } from '@/lib/opensignal/analytics';
 import type { InvestigationBundle } from '@/lib/db/types';
+
+const TONE_COLORS: Record<string, string> = {
+  Positif: '#10B981',
+  Negatif: '#F43F5E',
+  Netral: '#64748B',
+  Campuran: '#F59E0B',
+};
+
+const TONE_LABELS_ID: Record<string, string> = {
+  positive: 'Positif',
+  negative: 'Negatif',
+  neutral: 'Netral',
+  mixed: 'Campuran',
+};
 
 export function AnalyticsView({
   analytics,
@@ -26,45 +48,29 @@ export function AnalyticsView({
 }) {
   const mediaToneData = useMemo(
     () => [
-      { label: 'Positif', jumlah: analytics.mediaTone.positive },
-      { label: 'Negatif', jumlah: analytics.mediaTone.negative },
-      { label: 'Netral', jumlah: analytics.mediaTone.neutral },
-      { label: 'Campuran', jumlah: analytics.mediaTone.mixed },
+      { label: 'Positif', jumlah: analytics.mediaTone.positive, color: TONE_COLORS.Positif },
+      { label: 'Negatif', jumlah: analytics.mediaTone.negative, color: TONE_COLORS.Negatif },
+      { label: 'Netral', jumlah: analytics.mediaTone.neutral, color: TONE_COLORS.Netral },
+      { label: 'Campuran', jumlah: analytics.mediaTone.mixed, color: TONE_COLORS.Campuran },
     ],
     [analytics]
   );
 
+  const hasEnoughTrendPoints = analytics.trendSeries.length >= 3;
+
   return (
     <div className="p-6 max-w-7xl mx-auto space-y-6 h-full overflow-y-auto">
-      <div>
-        <h1 className="text-xl font-bold text-slate-100">Analitik Intelijen Deterministik</h1>
-        <p className="text-xs text-slate-400 mt-0.5">
-          Seluruh metrik statistik dihitung secara deterministik dari dokumen dan bukti tersimpan — memisahkan nada media, opini terekspresikan, dan keterbatasan generalisasi populasi.
-        </p>
-      </div>
-
-      {/* Methodological Population Non-Generalizability Banner */}
-      <div className="rounded-xl border border-amber-800/70 bg-amber-950/25 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div className="space-y-1 text-xs">
-            <div className="font-semibold text-amber-200 flex flex-wrap items-center gap-2">
-              <span>Penilaian Sentimen Publik &amp; Batas Generalisasi</span>
-              <span className="font-mono text-[10px] px-2 py-0.5 rounded border border-amber-700/70 bg-amber-950/60 text-amber-300">
-                isGeneralizableToPopulation: {String(analytics.publicSentimentAssessment.isGeneralizableToPopulation)}
-              </span>
-            </div>
-            <p className="text-slate-200 leading-relaxed">
-              {analytics.publicSentimentAssessment.methodologicalStatement}
-            </p>
-            <p className="text-amber-300/90 font-mono text-[11px]">
-              {analytics.publicSentimentAssessment.biasRiskNote}
-            </p>
-          </div>
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-slate-100">Analitik Deterministik</h1>
+          <p className="text-xs text-slate-400 mt-0.5">
+            Metrik dihitung langsung dari dokumen dan bukti tersimpan — memisahkan nada pemberitaan, opini, dan generalisasi sampel.
+          </p>
         </div>
-        <div className="text-right font-mono text-[11px] text-slate-300 shrink-0 tabular-nums">
-          <div>Sampel: {analytics.publicSentimentAssessment.sampleSizeDocuments} dok</div>
-          <div>Sumber: {analytics.publicSentimentAssessment.sampledSourcesCount} sumber</div>
+
+        <div className="text-xs text-slate-400 tabular-nums">
+          Sampel: {analytics.publicSentimentAssessment.sampleSizeDocuments} dok ·{' '}
+          {analytics.publicSentimentAssessment.sampledSourcesCount} sumber · tidak dapat digeneralisasi ke populasi
         </div>
       </div>
 
@@ -78,13 +84,13 @@ export function AnalyticsView({
         </div>
         <div className="bg-[#101721] border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Dokumen Unik</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-cyan-300 mt-1">
+          <div className="text-2xl font-bold font-mono tabular-nums text-slate-100 mt-1">
             {analytics.counts.uniqueDocuments}
           </div>
         </div>
         <div className="bg-[#101721] border border-slate-800 rounded-xl p-4">
           <div className="text-xs text-slate-400">Sumber Independen</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-teal-300 mt-1">
+          <div className="text-2xl font-bold font-mono tabular-nums text-emerald-300 mt-1">
             {analytics.counts.uniqueSources}
           </div>
         </div>
@@ -105,74 +111,99 @@ export function AnalyticsView({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Trend & Baseline Chart */}
         <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-100">
-              Deteksi Tren &amp; Garis Dasar Waktu
-            </h2>
-            <p className="text-xs text-slate-400">
-              Frekuensi dokumen dan observasi dibanding garis dasar rata-rata.
-            </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-100">
+                Tren Dokumen &amp; Garis Dasar Waktu
+              </h2>
+              <p className="text-xs text-slate-400">
+                Frekuensi dokumen dan observasi dibanding rata-rata harian.
+              </p>
+            </div>
+            <span className="text-xs text-slate-400 tabular-nums shrink-0">
+              {analytics.trendSeries.length} hari
+            </span>
           </div>
-          <div className="h-60">
-            <ResponsiveContainer width="100%" height="100%">
-              <LineChart data={analytics.trendSeries}>
-                <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" />
-                <XAxis dataKey="date" stroke="#64748B" fontSize={11} />
-                <YAxis stroke="#64748B" fontSize={11} />
-                <Tooltip
-                  contentStyle={{
-                    backgroundColor: '#0E141C',
-                    borderColor: '#1E293B',
-                    fontSize: '12px',
-                  }}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="documents"
-                  name="Dokumen"
-                  stroke="#06B6D4"
-                  strokeWidth={2}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="observations"
-                  name="Observasi"
-                  stroke="#14B8A6"
-                  strokeWidth={2}
-                />
-                <Line
-                  type="monotone"
-                  dataKey="baseline"
-                  name="Garis Dasar"
-                  stroke="#D97706"
-                  strokeDasharray="4 4"
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
+
+          {!hasEnoughTrendPoints ? (
+            <div className="h-60 flex flex-col items-center justify-center text-center border border-slate-800/70 rounded-lg bg-[#0B1017] p-4">
+              <div className="text-xs font-medium text-slate-300">
+                Data rentang waktu belum cukup ({analytics.trendSeries.length} titik hari)
+              </div>
+              <p className="text-xs text-slate-500 mt-1 max-w-xs">
+                Grafik tren ditampilkan setelah terkumpul minimal 3 tanggal pengamatan berbeda.
+              </p>
+            </div>
+          ) : (
+            <div className="h-60">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={analytics.trendSeries}>
+                  <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" />
+                  <XAxis dataKey="date" stroke="#64748B" fontSize={11} />
+                  <YAxis stroke="#64748B" fontSize={11} allowDecimals={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0E141C',
+                      borderColor: '#1E293B',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Line
+                    type="monotone"
+                    dataKey="documents"
+                    name="Dokumen"
+                    stroke="#06B6D4"
+                    strokeWidth={2}
+                    dot={{ r: 3 }}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="observations"
+                    name="Observasi"
+                    stroke="#10B981"
+                    strokeWidth={2}
+                    dot={{ r: 3 }}
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="baseline"
+                    name="Garis dasar"
+                    stroke="#F59E0B"
+                    strokeDasharray="4 4"
+                    dot={false}
+                    isAnimationActive={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
 
-        {/* Media Tone Distribution (distinct from Public Sentiment) */}
+        {/* Media Tone Distribution with Semantic Colors */}
         <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
           <div className="flex items-start justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                Nada Media Dokumen Sampel (Media Tone)
+                Nada Media Dokumen Sampel
               </h2>
               <p className="text-xs text-slate-400">
                 {analytics.sentimentBreakdown.coverageNote}
               </p>
             </div>
-            <span className="text-[11px] font-mono px-2 py-0.5 rounded border border-slate-700 bg-[#0A0F15] text-cyan-300 shrink-0">
-              Dominan: {analytics.mediaTone.dominantTone}
+            <span className="text-xs text-slate-300 shrink-0">
+              Dominan: {TONE_LABELS_ID[analytics.mediaTone.dominantTone] ?? analytics.mediaTone.dominantTone}
             </span>
           </div>
-          <div className="h-60">
+
+          <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={mediaToneData}>
                 <CartesianGrid stroke="#1E293B" strokeDasharray="3 3" />
                 <XAxis dataKey="label" stroke="#64748B" fontSize={11} />
-                <YAxis stroke="#64748B" fontSize={11} />
+                <YAxis stroke="#64748B" fontSize={11} allowDecimals={false} />
                 <Tooltip
                   contentStyle={{
                     backgroundColor: '#0E141C',
@@ -180,9 +211,28 @@ export function AnalyticsView({
                     fontSize: '12px',
                   }}
                 />
-                <Bar dataKey="jumlah" name="Jumlah Dokumen" fill="#14B8A6" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="jumlah" name="Jumlah dokumen" radius={[4, 4, 0, 0]} isAnimationActive={false}>
+                  {mediaToneData.map((entry) => (
+                    <Cell key={entry.label} fill={entry.color} />
+                  ))}
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-400">
+            <div className="flex flex-wrap items-center gap-3">
+              {mediaToneData.map((item) => (
+                <span key={item.label} className="inline-flex items-center gap-1.5">
+                  <span
+                    className="w-2.5 h-2.5 rounded-sm"
+                    style={{ backgroundColor: item.color }}
+                  />
+                  <span>{item.label}</span>
+                </span>
+              ))}
+            </div>
+            <span>n={analytics.publicSentimentAssessment.sampleSizeDocuments} · non-populasi</span>
           </div>
         </div>
       </div>
@@ -194,28 +244,25 @@ export function AnalyticsView({
             <div className="flex items-center gap-2">
               <MessageSquareQuote className="w-4 h-4 text-amber-400" />
               <h2 className="text-sm font-semibold text-slate-100">
-                Opini Terekspresikan (Expressed Opinions)
+                Opini Terekspresikan
               </h2>
             </div>
-            <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+            <span className="text-xs text-slate-400 tabular-nums">
               {analytics.expressedOpinions.documentsWithOpinions} dok ·{' '}
               {analytics.expressedOpinions.sourceReportedClaimsCount} klaim sumber
             </span>
           </div>
-          <p className="text-xs text-slate-400">
-            Pernyataan opini atau klaim yang dilaporkan sumber dipisahkan dari pengukuran nada dokumen keseluruhan maupun kesimpulan faktual.
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {analytics.publicSentimentAssessment.methodologicalStatement}
           </p>
           {analytics.expressedOpinions.sampleStatements.length === 0 ? (
             <div className="text-xs text-slate-500">
               Tidak ada pernyataan opini eksplisit yang terdeteksi pada korpus saat ini.
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="divide-y divide-slate-800/70 border-t border-slate-800/70">
               {analytics.expressedOpinions.sampleStatements.map((stmt, idx) => (
-                <div
-                  key={idx}
-                  className="p-2.5 rounded border border-slate-800 bg-[#0A0F15] text-xs text-slate-200 leading-relaxed"
-                >
+                <div key={idx} className="py-2.5 text-xs text-slate-200 leading-relaxed">
                   {stmt}
                 </div>
               ))}
@@ -231,7 +278,7 @@ export function AnalyticsView({
                 Disambiguasi Entitas Kanonis
               </h2>
             </div>
-            <span className="text-[11px] font-mono text-teal-300 tabular-nums">
+            <span className="text-xs text-emerald-300 tabular-nums">
               {analytics.entityDisambiguation.rawMentionsCount} →{' '}
               {analytics.entityDisambiguation.canonicalEntitiesCount} kanonis (
               {analytics.entityDisambiguation.mergedAliasesCount} alias digabung)
@@ -241,29 +288,34 @@ export function AnalyticsView({
             <div className="text-xs text-slate-500">Belum ada entitas untuk disambiguasi.</div>
           ) : (
             <div className="divide-y divide-slate-800/70 text-xs max-h-60 overflow-y-auto">
-              {analytics.entityDisambiguation.canonicalGroups.slice(0, 10).map((grp) => (
-                <div
-                  key={`${grp.entityType}:${grp.canonicalValue}`}
-                  className="py-2 flex items-start justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#141D28] border border-slate-700 text-cyan-300">
-                        {grp.entityType}
-                      </span>
-                      <span className="font-mono text-slate-100 truncate">
-                        {grp.canonicalValue}
-                      </span>
+              {analytics.entityDisambiguation.canonicalGroups.slice(0, 10).map((grp) => {
+                const meta = getEntityMeta(grp.entityType);
+                return (
+                  <div
+                    key={`${grp.entityType}:${grp.canonicalValue}`}
+                    className="py-2 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: meta.hex }}
+                        />
+                        <span className="text-slate-400">{meta.label}</span>
+                        <span className="font-mono text-slate-100 truncate">
+                          {grp.canonicalValue}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+                        Varian: {grp.variants.join(', ')}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                      Varian: {grp.variants.join(', ')}
-                    </div>
+                    <span className="font-mono tabular-nums text-slate-300 shrink-0">
+                      {grp.evidenceCount} bukti
+                    </span>
                   </div>
-                  <span className="font-mono tabular-nums text-slate-300 shrink-0">
-                    {grp.evidenceCount} bukti
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -282,12 +334,12 @@ export function AnalyticsView({
               {analytics.topicKeywords.slice(0, 8).map((kw) => (
                 <div key={kw.term} className="py-2 flex items-center justify-between gap-2">
                   <div>
-                    <span className="font-mono text-cyan-300 font-medium">{kw.term}</span>
+                    <span className="font-medium text-slate-100">{kw.term}</span>
                     <span className="text-slate-500 ml-2">
-                      ko-okurensi: {kw.coOccurring.join(', ') || '-'}
+                      terkait: {kw.coOccurring.join(', ') || '-'}
                     </span>
                   </div>
-                  <span className="font-mono tabular-nums text-slate-200">{kw.count}</span>
+                  <span className="font-mono tabular-nums text-slate-300">{kw.count}</span>
                 </div>
               ))}
             </div>
@@ -353,226 +405,264 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
     }
   };
 
+  const supportingClaimsCount = report.keyFindings.filter(
+    (f) => f.evidenceIds.length > 0
+  ).length;
+
   return (
-    <div className="p-6 max-w-5xl mx-auto space-y-6 h-full overflow-y-auto">
-      <div className="flex flex-wrap items-center justify-between gap-4 no-print">
-        <div>
-          <h1 className="text-xl font-bold text-slate-100">Laporan Intelijen Terstruktur</h1>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Setiap pernyataan berlabel status epistemik eksplisit; hipotesis belum terverifikasi tidak pernah dipromosikan menjadi fakta.
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={downloadingFormat !== null}
-            onClick={() => handleExport('markdown')}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-[#141D28] text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>{downloadingFormat === 'markdown' ? 'Mengunduh...' : 'Ekspor Markdown'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={downloadingFormat !== null}
-            onClick={() => handleExport('json')}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-[#141D28] text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>{downloadingFormat === 'json' ? 'Mengunduh...' : 'Ekspor JSON'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Cetak / PDF</span>
-          </button>
-        </div>
-      </div>
-
-      {exportError && (
-        <div className="px-4 py-2 rounded-lg border border-rose-800/70 bg-rose-950/30 text-xs text-rose-200 no-print">
-          {exportError}
-        </div>
-      )}
-
-      <article className="bg-[#101721] border border-slate-800 rounded-xl p-6 md:p-8 space-y-6">
-        <div className="border-b border-slate-800 pb-4 space-y-1">
-          <div className="text-xs font-mono text-slate-400">
-            {report.isDemoData ? 'STATUS: DATA CONTOH (DEMO)' : 'STATUS: HASIL AKUISISI NYATA'} · {report.generatedAt}
+    <div className="p-6 h-full overflow-y-auto">
+      <div className="max-w-[72ch] mx-auto space-y-6">
+        <div className="flex flex-wrap items-center justify-between gap-4 no-print">
+          <div>
+            <h1 className="text-xl font-bold text-slate-100">Laporan Intelijen Terstruktur</h1>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Setiap temuan disertai status epistemik eksplisit dan referensi bukti asal.
+            </p>
           </div>
-          <h2 className="text-2xl font-bold text-slate-100">{bundle.investigation.title}</h2>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={downloadingFormat !== null}
+              onClick={() => handleExport('markdown')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-[#141D28] text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{downloadingFormat === 'markdown' ? 'Mengunduh...' : 'Markdown'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={downloadingFormat !== null}
+              onClick={() => handleExport('json')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-700 bg-[#141D28] text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{downloadingFormat === 'json' ? 'Mengunduh...' : 'JSON'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>Cetak / PDF</span>
+            </button>
+          </div>
         </div>
 
-        <section className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-cyan-300">1. Objektif &amp; 2. Ruang Lingkup</h3>
-          <p className="text-sm text-slate-200 leading-relaxed">{report.objective}</p>
-          <div className="text-xs font-mono text-slate-400">
-            Cakupan: {report.scopeAndPeriod.scope.join(', ')} · {report.scopeAndPeriod.totalDocuments} dokumen ({report.scopeAndPeriod.uniqueDocuments} unik) dari {report.scopeAndPeriod.uniqueSources} sumber
+        {exportError && (
+          <div className="px-4 py-2 rounded-lg border border-rose-800/70 bg-rose-950/30 text-xs text-rose-200 no-print">
+            {exportError}
           </div>
-        </section>
+        )}
 
-        <section className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-cyan-300">3. Ringkasan Eksekutif</h3>
-          <p className="text-sm text-slate-200 leading-relaxed">{report.executiveSummary}</p>
-        </section>
+        <article className="bg-[#101721] border border-slate-800 rounded-xl p-6 md:p-8 space-y-7">
+          <div className="border-b border-slate-800 pb-5 space-y-1.5">
+            <div className="text-xs text-slate-400 tabular-nums">
+              {report.isDemoData ? 'Data Contoh (Demo)' : 'Hasil Akuisisi Aktif'} ·{' '}
+              {formatTimestamp(report.generatedAt)}
+            </div>
+            <h2 className="text-2xl font-bold text-slate-100 leading-tight">
+              {bundle.investigation.title}
+            </h2>
+          </div>
 
-        <section className="space-y-2.5">
-          <h3 className="text-sm font-semibold text-cyan-300">4. Temuan Utama</h3>
-          {report.keyFindings.length === 0 ? (
-            <div className="text-xs text-slate-400">Belum ada temuan klaim.</div>
-          ) : (
-            <div className="space-y-2">
-              {report.keyFindings.map((f) => (
-                <div
-                  key={f.id}
-                  className="p-3 rounded-lg border border-slate-800 bg-[#0B1017] space-y-1"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <EpistemicLabelText label={f.epistemicLabel} />
-                    <span className="text-[11px] font-mono text-slate-400">
-                      {f.verificationStatus} · {Math.round(f.confidence * 100)}%
-                    </span>
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">1. Objektif</h3>
+            <p className="text-sm text-slate-300 leading-relaxed">{report.objective}</p>
+          </section>
+
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              2. Ruang Lingkup &amp; Periode
+            </h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Cakupan: {report.scopeAndPeriod.scope.join(', ')} ·{' '}
+              {report.scopeAndPeriod.totalDocuments} dokumen ({report.scopeAndPeriod.uniqueDocuments}{' '}
+              unik) dari {report.scopeAndPeriod.uniqueSources} sumber independen.
+            </p>
+          </section>
+
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">3. Ringkasan Eksekutif</h3>
+            <p className="text-sm text-slate-300 leading-relaxed">{report.executiveSummary}</p>
+          </section>
+
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">4. Temuan Utama</h3>
+            {report.keyFindings.length === 0 ? (
+              <div className="text-xs text-slate-400">Belum ada temuan klaim.</div>
+            ) : (
+              <div className="divide-y divide-slate-800/80 border-t border-b border-slate-800">
+                {report.keyFindings.map((f) => (
+                  <div key={f.id} className="py-3 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <EpistemicLabelText label={f.epistemicLabel} />
+                      <VerificationStatusText status={f.verificationStatus} />
+                      <span className="text-xs font-mono tabular-nums text-slate-400">
+                        {Math.round(f.confidence * 100)}%
+                      </span>
+                    </div>
+                    <p className="text-sm text-slate-100 leading-relaxed">{f.statement}</p>
+                    <div className="text-xs text-slate-500">
+                      Referensi bukti: {f.evidenceIds.join(', ') || 'Tidak ada bukti tertaut'}
+                    </div>
                   </div>
-                  <p className="text-sm text-slate-100">{f.statement}</p>
-                  <div className="text-[11px] font-mono text-slate-500">
-                    Referensi Bukti: {f.evidenceIds.join(', ') || 'Tidak ada bukti tertaut'}
-                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              5. Observasi Statistik &amp; Pemisahan Nada Media
+            </h3>
+            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
+              {report.statisticalObservations.map((obs, i) => (
+                <li key={i}>{obs}</li>
+              ))}
+            </ul>
+            <p className="text-xs text-slate-400 pt-1 leading-relaxed">
+              Catatan metodologi: {report.publicSentimentDisclaimer.methodologicalStatement}
+            </p>
+          </section>
+
+          <section className="space-y-2.5">
+            <h3 className="text-sm font-semibold text-slate-100">6. Jaringan Entitas</h3>
+            <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800 text-xs">
+              {report.entityNetworkSummary.slice(0, 12).map((r, i) => (
+                <div key={i} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-200">
+                    <span className="font-medium">{r.source}</span>{' '}
+                    <span className="text-slate-400">
+                      {formatRelationshipLabel(r.relationship)}
+                    </span>{' '}
+                    <span className="font-medium">{r.target}</span>
+                  </span>
+                  <span className="text-slate-400">
+                    {EPISTEMIC_STATUS_LABELS[r.status as keyof typeof EPISTEMIC_STATUS_LABELS] ||
+                      r.status}
+                  </span>
                 </div>
               ))}
             </div>
-          )}
-        </section>
+          </section>
 
-        <section className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-cyan-300">5. Observasi Statistik &amp; Pemisahan Nada Media / Opini</h3>
-          <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1">
-            {report.statisticalObservations.map((obs, i) => (
-              <li key={i}>{obs}</li>
-            ))}
-          </ul>
-          <div className="mt-2 p-2.5 rounded border border-amber-800/50 bg-amber-950/20 text-[11px] text-amber-200">
-            {report.publicSentimentDisclaimer.methodologicalStatement} (isGeneralizableToPopulation:{' '}
-            {String(report.publicSentimentDisclaimer.isGeneralizableToPopulation)})
-          </div>
-        </section>
-
-        <section className="space-y-2">
-          <h3 className="text-sm font-semibold text-cyan-300">
-            6. Jaringan Entitas &amp; 7. Linimasa
-          </h3>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            <div className="border border-slate-800 rounded p-3 bg-[#0B1017] space-y-1.5">
-              <div className="font-semibold text-slate-200">Relasi Entitas</div>
-              {report.entityNetworkSummary.map((r, i) => (
-                <div key={i} className="text-slate-300 font-mono text-[11px]">
-                  {r.source} —[{r.relationship}]→ {r.target} ({r.status})
-                </div>
-              ))}
-            </div>
-            <div className="border border-slate-800 rounded p-3 bg-[#0B1017] space-y-1.5">
-              <div className="font-semibold text-slate-200">Linimasa</div>
+          <section className="space-y-2.5">
+            <h3 className="text-sm font-semibold text-slate-100">7. Linimasa Peristiwa</h3>
+            <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800 text-xs">
               {report.timeline.map((t, i) => (
-                <div key={i} className="text-slate-300 text-[11px]">
-                  <span className="font-mono text-slate-400">{t.timestamp.slice(0, 16)}</span> — {t.description}
+                <div key={i} className="py-2 flex items-start justify-between gap-4">
+                  <span className="text-slate-200">{t.description}</span>
+                  <span className="text-slate-400 tabular-nums shrink-0">
+                    {formatTimestamp(t.timestamp)}
+                  </span>
                 </div>
               ))}
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section className="space-y-2">
-          <h3 className="text-sm font-semibold text-cyan-300">
-            8. Bukti Pendukung &amp; 9. Bukti Kontradiktif / Catatan Audit
-          </h3>
-          {report.contradictoryOrDisputed.length === 0 ? (
-            <div className="text-xs text-slate-400">Tidak ada kontradiksi atau sengketa audit terbuka.</div>
-          ) : (
-            report.contradictoryOrDisputed.map((c) => (
-              <div
-                key={c.claimId}
-                className="p-3 rounded border border-amber-900/60 bg-amber-950/20 text-xs space-y-1"
-              >
-                <div className="font-mono text-amber-300">{c.verificationStatus}</div>
-                <div className="text-slate-100">{c.assertion}</div>
-                <div className="text-slate-400">{c.auditorNotes}</div>
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">8. Bukti Pendukung</h3>
+            <p className="text-sm text-slate-300 leading-relaxed">
+              Sebanyak {supportingClaimsCount} dari {report.keyFindings.length} klaim didukung langsung oleh{' '}
+              {bundle.evidence.length} unit kutipan bukti yang berasal dari{' '}
+              {report.scopeAndPeriod.uniqueSources} sumber independen.
+            </p>
+          </section>
+
+          <section className="space-y-2.5">
+            <h3 className="text-sm font-semibold text-slate-100">
+              9. Bukti Kontradiktif &amp; Catatan Audit
+            </h3>
+            {report.contradictoryOrDisputed.length === 0 ? (
+              <div className="text-xs text-slate-400">
+                Tidak ada kontradiksi atau sengketa audit terbuka.
               </div>
-            ))
-          )}
-        </section>
+            ) : (
+              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
+                {report.contradictoryOrDisputed.map((c) => (
+                  <div key={c.claimId} className="py-2.5 space-y-1 text-xs">
+                    <VerificationStatusText status={c.verificationStatus} />
+                    <div className="text-sm text-slate-100">{c.assertion}</div>
+                    {c.auditorNotes && <div className="text-slate-400">{c.auditorNotes}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
 
-        <section className="space-y-3">
-          <h3 className="text-sm font-semibold text-cyan-300">
-            10. Penilaian Keandalan Sumber &amp; Disambiguasi Entitas
-          </h3>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            <div className="border border-slate-800 rounded p-3 bg-[#0B1017] space-y-2">
-              <div className="font-semibold text-slate-200">Keandalan &amp; Konsentrasi Sumber</div>
-              {report.sourceReliabilityAssessment.length === 0 ? (
-                <div className="text-slate-500">Belum ada sumber terukur.</div>
-              ) : (
-                report.sourceReliabilityAssessment.map((src) => (
-                  <div key={src.sourceName} className="space-y-0.5 border-b border-slate-800/60 pb-1.5 last:border-b-0">
-                    <div className="flex justify-between font-mono text-[11px] text-slate-200">
-                      <span>{src.sourceName}</span>
-                      <span>
-                        {src.documentCount} dok ({src.sharePercent}%) · {src.duplicateCount} dup
+          <section className="space-y-3">
+            <h3 className="text-sm font-semibold text-slate-100">
+              10. Penilaian Keandalan Sumber &amp; Disambiguasi Entitas
+            </h3>
+            <div className="space-y-4 text-xs">
+              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
+                {report.sourceReliabilityAssessment.length === 0 ? (
+                  <div className="py-2 text-slate-500">Belum ada sumber terukur.</div>
+                ) : (
+                  report.sourceReliabilityAssessment.map((src) => (
+                    <div key={src.sourceName} className="py-2 space-y-0.5">
+                      <div className="flex justify-between font-medium text-slate-200 tabular-nums">
+                        <span>{src.sourceName}</span>
+                        <span className="text-slate-400">
+                          {src.documentCount} dok ({src.sharePercent}%) · {src.duplicateCount}{' '}
+                          duplikat
+                        </span>
+                      </div>
+                      <div className="text-slate-400">{src.assessment}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
+                {report.entityDisambiguationSummary.canonicalGroups.slice(0, 8).map((g) => {
+                  const meta = getEntityMeta(g.entityType);
+                  return (
+                    <div
+                      key={`${g.entityType}:${g.canonicalValue}`}
+                      className="py-2 flex items-start justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-slate-200 font-medium">
+                          {meta.label}: <span className="font-mono">{g.canonicalValue}</span>
+                        </div>
+                        <div className="text-slate-400 truncate">
+                          Varian: {g.variants.join(', ')}
+                        </div>
+                      </div>
+                      <span className="text-slate-400 tabular-nums shrink-0">
+                        {g.evidenceCount} bukti
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-400">{src.assessment}</div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            <div className="border border-slate-800 rounded p-3 bg-[#0B1017] space-y-2">
-              <div className="font-semibold text-slate-200">
-                Disambiguasi Kanonis ({report.entityDisambiguationSummary.canonicalEntitiesCount} grup ·{' '}
-                {report.entityDisambiguationSummary.mergedAliasesCount} alias digabung)
+                  );
+                })}
               </div>
-              {report.entityDisambiguationSummary.canonicalGroups.length === 0 ? (
-                <div className="text-slate-500">Belum ada grup kanonis.</div>
-              ) : (
-                report.entityDisambiguationSummary.canonicalGroups.slice(0, 8).map((g) => (
-                  <div
-                    key={`${g.entityType}:${g.canonicalValue}`}
-                    className="space-y-0.5 border-b border-slate-800/60 pb-1.5 last:border-b-0"
-                  >
-                    <div className="flex justify-between font-mono text-[11px] text-cyan-300">
-                      <span>
-                        [{g.entityType}] {g.canonicalValue}
-                      </span>
-                      <span className="text-slate-400">{g.evidenceCount} bukti</span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 truncate">
-                      Varian: {g.variants.join(', ')}
-                    </div>
-                  </div>
-                ))
-              )}
             </div>
-          </div>
-        </section>
+          </section>
 
-        <section className="space-y-1.5">
-          <h3 className="text-sm font-semibold text-cyan-300">
-            11. Keterbatasan Metodologis &amp; 12. Saran Lanjutan
-          </h3>
-          <ul className="list-disc pl-5 text-xs text-slate-300 space-y-1">
-            {report.uncertaintiesAndLimitations.map((u, i) => (
-              <li key={`u-${i}`}>{u}</li>
-            ))}
-            {report.followUpSuggestions.map((f, i) => (
-              <li key={`f-${i}`} className="text-cyan-200">
-                Rekomendasi: {f}
-              </li>
-            ))}
-          </ul>
-        </section>
-      </article>
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">
+              11. Keterbatasan Metodologis
+            </h3>
+            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
+              {report.uncertaintiesAndLimitations.map((u, i) => (
+                <li key={`u-${i}`}>{u}</li>
+              ))}
+            </ul>
+          </section>
+
+          <section className="space-y-2">
+            <h3 className="text-sm font-semibold text-slate-100">12. Saran Tindak Lanjut</h3>
+            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
+              {report.followUpSuggestions.map((f, i) => (
+                <li key={`f-${i}`}>{f}</li>
+              ))}
+            </ul>
+          </section>
+        </article>
+      </div>
     </div>
   );
 }
