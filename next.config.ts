@@ -2,6 +2,7 @@ import type {NextConfig} from 'next';
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  allowedDevOrigins: ['**.run.app', '**.aistudio.google.com', 'localhost', '127.0.0.1'],
   typescript: {
     ignoreBuildErrors: false,
   },

@@ -39,8 +39,19 @@ export interface ResolvedAgentCredential {
 
 export const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b';
 
-export function normalizeGroqModel(model?: string): string {
-  if (!model || !model.trim()) return DEFAULT_GROQ_MODEL;
+export const DEFAULT_GROQ_MODEL_BY_ROLE: Record<AgentRole, string> = {
+  recon: 'openai/gpt-oss-120b',
+  analyst: 'qwen/qwen3.8-27b',
+  auditor: 'openai/gpt-oss-120b',
+};
+
+export function getDefaultModelForRole(role: AgentRole): string {
+  return DEFAULT_GROQ_MODEL_BY_ROLE[role] ?? DEFAULT_GROQ_MODEL;
+}
+
+export function normalizeGroqModel(model?: string, role: AgentRole = 'analyst'): string {
+  const fallback = getDefaultModelForRole(role);
+  if (!model || !model.trim()) return fallback;
   const trimmed = model.trim();
   const lower = trimmed.toLowerCase();
   if (
@@ -52,9 +63,13 @@ export function normalizeGroqModel(model?: string): string {
   ) {
     return 'qwen/qwen3.8-27b';
   }
-  if (trimmed === 'gpt-oss-120b') return 'openai/gpt-oss-120b';
-  if (trimmed === 'gpt-oss-20b') return 'openai/gpt-oss-20b';
-  if (lower.includes('llama')) return DEFAULT_GROQ_MODEL;
+  if (lower === 'gpt-oss-120b' || lower === 'openai/gpt-oss-120b') {
+    return 'openai/gpt-oss-120b';
+  }
+  if (lower === 'gpt-oss-20b' || lower === 'openai/gpt-oss-20b') {
+    return 'openai/gpt-oss-20b';
+  }
+  if (lower.includes('llama')) return fallback;
   return trimmed;
 }
 
@@ -113,8 +128,8 @@ export function resolveAgentCredential(role: AgentRole): ResolvedAgentCredential
     stored.model ||
     envModelMap[role] ||
     process.env.GROQ_MODEL ||
-    DEFAULT_GROQ_MODEL;
-  const model = normalizeGroqModel(rawModel);
+    getDefaultModelForRole(role);
+  const model = normalizeGroqModel(rawModel, role);
 
   return {
     role,
@@ -187,12 +202,12 @@ export async function discoverGroqModels(): Promise<{
       source: 'catalog_fallback',
       note: 'Daftar model langsung akan dimuat dari https://api.groq.com/openai/v1/models setelah minimal satu kunci tersedia.',
       models: [
+        inferModelCapabilities('openai/gpt-oss-120b', 'OpenAI'),
         inferModelCapabilities('qwen/qwen3.8-27b', 'Alibaba Cloud'),
+        inferModelCapabilities('openai/gpt-oss-20b', 'OpenAI'),
         inferModelCapabilities('qwen3.8-27b', 'Alibaba Cloud'),
         inferModelCapabilities('qwen-qwq-32b', 'Alibaba Cloud'),
         inferModelCapabilities('qwen-2.5-coder-32b', 'Alibaba Cloud'),
-        inferModelCapabilities('openai/gpt-oss-120b', 'OpenAI'),
-        inferModelCapabilities('openai/gpt-oss-20b', 'OpenAI'),
       ],
     };
   }
@@ -218,17 +233,17 @@ export async function discoverGroqModels(): Promise<{
         context_window: m.context_window,
       }))
       .sort((a, b) => {
-        // Prioritize qwen3.8-27b and qwen models at the top
-        const aQwen38 = a.id.includes('qwen3.8');
-        const bQwen38 = b.id.includes('qwen3.8');
-        if (aQwen38 && !bQwen38) return -1;
-        if (!aQwen38 && bQwen38) return 1;
-
-        const aQwen = a.id.toLowerCase().includes('qwen');
-        const bQwen = b.id.toLowerCase().includes('qwen');
-        if (aQwen && !bQwen) return -1;
-        if (!aQwen && bQwen) return 1;
-
+        const rank = (id: string) => {
+          if (id === 'openai/gpt-oss-120b') return 0;
+          if (id === 'qwen/qwen3.8-27b') return 1;
+          if (id === 'openai/gpt-oss-20b') return 2;
+          if (id.includes('qwen3.8')) return 3;
+          if (id.toLowerCase().includes('qwen')) return 4;
+          return 5;
+        };
+        const ra = rank(a.id);
+        const rb = rank(b.id);
+        if (ra !== rb) return ra - rb;
         return a.id.localeCompare(b.id);
       });
 
@@ -238,10 +253,9 @@ export async function discoverGroqModels(): Promise<{
       source: 'catalog_fallback',
       note: `Gagal mengambil daftar model langsung dari Groq (${err instanceof Error ? err.message : 'kesalahan jaringan'}). Menampilkan daftar referensi default.`,
       models: [
-        inferModelCapabilities('qwen/qwen3.8-27b', 'Alibaba Cloud'),
-        inferModelCapabilities('qwen3.8-27b', 'Alibaba Cloud'),
-        inferModelCapabilities('qwen-qwq-32b', 'Alibaba Cloud'),
         inferModelCapabilities('openai/gpt-oss-120b', 'OpenAI'),
+        inferModelCapabilities('qwen/qwen3.8-27b', 'Alibaba Cloud'),
+        inferModelCapabilities('openai/gpt-oss-20b', 'OpenAI'),
       ],
     };
   }
@@ -263,8 +277,8 @@ export async function testAgentConnection(
   const now = new Date().toISOString();
 
   const apiKey = options?.apiKey?.trim() || cred.apiKey;
-  const rawModel = options?.model?.trim() || cred.model || DEFAULT_GROQ_MODEL;
-  const model = normalizeGroqModel(rawModel);
+  const rawModel = options?.model?.trim() || cred.model || getDefaultModelForRole(role);
+  const model = normalizeGroqModel(rawModel, role);
 
   if (!apiKey) {
     repo.saveAgentSettings({

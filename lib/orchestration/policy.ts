@@ -2,9 +2,9 @@ import { CONNECTOR_MAP } from '@/lib/connectors/registry';
 import type { AutonomyMode, RunGuardrails } from '@/lib/opensignal/types';
 
 export const DEFAULT_GUARDRAILS: RunGuardrails = {
-  maxRounds: 2,
-  maxConnectorCalls: 12,
-  maxTokensBudget: 16000,
+  maxRounds: 3,
+  maxConnectorCalls: 14,
+  maxTokensBudget: 24000,
   maxParallelTasks: 4,
 };
 
@@ -64,7 +64,8 @@ export function classifyProposalAction(params: {
     return 'REQUIRE_APPROVAL';
   }
 
-  // SEMI_AUTONOMOUS: Tier-1 keyless metadata/search runs automatically unless arbitrary URL fetch or unknown connector
+  // SEMI_AUTONOMOUS: Tier-1 keyless metadata/search and Tier-2 Groq browser_search run automatically
+  // unless an arbitrary host fetch (`public_url_fetch`) or unvetted new target (`isNewDomainOrUrl`) is requested
   const connector = CONNECTOR_MAP.get(connectorId);
   if (!connector || !connector.enabled) {
     return 'REQUIRE_APPROVAL';
@@ -72,7 +73,7 @@ export function classifyProposalAction(params: {
   if (connectorId === 'public_url_fetch' || isNewDomainOrUrl) {
     return 'REQUIRE_APPROVAL';
   }
-  if (connector.authClass === 'FREE_NO_AUTH') {
+  if (connector.authClass === 'FREE_NO_AUTH' || connectorId === 'groq_web_search') {
     return 'AUTO_EXECUTE';
   }
   return 'REQUIRE_APPROVAL';

@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { useDeviceKind } from '@/hooks/use-device';
-import { AuthGate, AuthProvider, useAuth } from './AuthContext';
+import { AuthGate, AuthProvider, type InitialAuthStatus, useAuth } from './AuthContext';
 import { WorkflowWorkspace } from './WorkflowWorkspace';
 import { IntelligenceWorkstationView } from './IntelligenceWorkstationView';
 import { InvestigationHistoryView } from './OverviewAndHistoryViews';
@@ -31,7 +31,11 @@ import { ConnectorManagerView } from './ConnectorManagerView';
 import { AgentControlCenterView } from './AgentControlCenterView';
 import { AnalyticsView, IntelligenceReportView } from './AnalyticsAndReportViews';
 import { SettingsView } from './SettingsView';
-import { CommandPaletteModal, NewInvestigationModal } from './CommandPaletteModal';
+import {
+  CommandPaletteModal,
+  NewInvestigationModal,
+  type CreateInvestigationFormPayload,
+} from './CommandPaletteModal';
 import type { InvestigationBundle } from '@/lib/db/types';
 import type { DeterministicAnalyticsSummary } from '@/lib/opensignal/analytics';
 import type {
@@ -70,12 +74,14 @@ export function normalizePageId(raw?: string | null): WorkspacePageId {
 export function OpenSignalShell({
   initialPage = 'workspace',
   initialConnectors,
+  initialAuthStatus,
 }: {
   initialPage?: WorkspacePageId | 'overview' | 'graph';
   initialConnectors: ConnectorDefinition[];
+  initialAuthStatus?: InitialAuthStatus;
 }) {
   return (
-    <AuthProvider>
+    <AuthProvider initialAuthStatus={initialAuthStatus}>
       <AuthGate>
         <AuthenticatedWorkstation
           initialPage={normalizePageId(initialPage)}
@@ -113,6 +119,10 @@ function AuthenticatedWorkstation({
   const [focusEntityId, setFocusEntityId] = useState<string | null>(null);
   const [focusClaimId, setFocusClaimId] = useState<string | null>(null);
   const [focusEvidenceId, setFocusEvidenceId] = useState<string | null>(null);
+  const [preferredWorkflowSubTab, setPreferredWorkflowSubTab] = useState<
+    'design' | 'live' | 'replay'
+  >('design');
+  const [preferredRunId, setPreferredRunId] = useState<string | null>(null);
 
   const loadInvestigation = useCallback(
     async (id: string) => {
@@ -138,6 +148,8 @@ function AuthenticatedWorkstation({
           const err = await detailRes.json().catch(() => ({}));
           setLoadError(err.error || 'Gagal memuat detail investigasi.');
         }
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : 'Gagal memuat detail investigasi.');
       } finally {
         setLoadingBundle(false);
       }
@@ -224,13 +236,7 @@ function AuthenticatedWorkstation({
     await loadInvestigation(activeInvestigationId);
   }, [activeInvestigationId, loadInvestigation]);
 
-  const handleCreateInvestigation = async (payload: {
-    title: string;
-    objective: string;
-    scope: string[];
-    template: 'domain_infra' | 'news_narrative' | 'software_cve' | 'blank';
-    initialTarget: string;
-  }) => {
+  const handleCreateInvestigation = async (payload: CreateInvestigationFormPayload) => {
     const res = await authFetch('/api/investigations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -241,6 +247,9 @@ function AuthenticatedWorkstation({
       throw new Error(err.error || 'Gagal membuat investigasi.');
     }
     const created = await res.json();
+    const runId = typeof created.runId === 'string' ? created.runId : null;
+    setPreferredRunId(runId);
+    setPreferredWorkflowSubTab(runId ? 'live' : 'design');
     await loadInvestigation(created.investigation.id);
     setActivePage('workflow');
   };
@@ -350,7 +359,11 @@ function AuthenticatedWorkstation({
           <select
             aria-label="Pilih Investigasi Aktif"
             value={bundle.investigation.id}
-            onChange={(e) => loadInvestigation(e.target.value)}
+            onChange={(e) => {
+              setPreferredRunId(null);
+              setPreferredWorkflowSubTab('design');
+              loadInvestigation(e.target.value);
+            }}
             className="hidden md:block bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100 max-w-[240px] truncate focus:outline-none focus:border-cyan-500"
           >
             {investigations.map((inv) => (
@@ -422,7 +435,11 @@ function AuthenticatedWorkstation({
           <select
             id="mobile-investigation"
             value={bundle.investigation.id}
-            onChange={(e) => loadInvestigation(e.target.value)}
+            onChange={(e) => {
+              setPreferredRunId(null);
+              setPreferredWorkflowSubTab('design');
+              loadInvestigation(e.target.value);
+            }}
             className="flex-1 min-w-0 bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 truncate focus:outline-none focus:border-cyan-500"
           >
             {investigations.map((inv) => (
@@ -490,8 +507,10 @@ function AuthenticatedWorkstation({
 
           {activePage === 'workflow' && (
             <WorkflowWorkspace
-              key={bundle.investigation.id}
+              key={`${bundle.investigation.id}:${preferredRunId || ''}`}
               bundle={bundle}
+              initialSubTab={preferredWorkflowSubTab}
+              initialRunId={preferredRunId}
               onRefreshBundle={refreshActiveBundle}
               onNavigateSettings={() => setActivePage('settings')}
             />
@@ -525,6 +544,7 @@ function AuthenticatedWorkstation({
 
           {activePage === 'agents' && (
             <AgentControlCenterView
+              key={bundle.investigation.id}
               bundle={bundle}
               agents={agents}
               onRefreshBundle={refreshActiveBundle}
@@ -532,7 +552,9 @@ function AuthenticatedWorkstation({
             />
           )}
 
-          {activePage === 'analytics' && <AnalyticsView analytics={analytics} />}
+          {activePage === 'analytics' && (
+            <AnalyticsView analytics={analytics} bundle={bundle} />
+          )}
 
           {activePage === 'reports' && <IntelligenceReportView bundle={bundle} />}
 

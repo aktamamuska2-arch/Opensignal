@@ -198,8 +198,9 @@ export function IntelligenceWorkstationView({
   const { agentRuns } = bundle;
 
   const latestAgentRunByRole = useMemo(() => {
+    const sorted = [...agentRuns].sort((a, b) => b.start_time.localeCompare(a.start_time));
     const map: Partial<Record<AgentRole, (typeof agentRuns)[0]>> = {};
-    for (const r of agentRuns) {
+    for (const r of sorted) {
       if (!map[r.agent_role]) map[r.agent_role] = r;
     }
     return map;

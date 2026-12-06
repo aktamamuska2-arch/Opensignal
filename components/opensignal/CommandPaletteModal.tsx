@@ -257,6 +257,28 @@ export function CommandPaletteModal({
   );
 }
 
+const PRESET_CONSTRAINTS = [
+  'Fokus infrastruktur & DNS',
+  'Hanya sumber pasif (tanpa fetch URL)',
+  'Tanpa sumber berita',
+  'Sertakan berita & narasi',
+  'Fokus kerentanan CVE',
+  'Fokus paket & rantai pasok',
+];
+
+export interface CreateInvestigationFormPayload {
+  mode: 'ai_dynamic' | 'manual';
+  title?: string;
+  objective: string;
+  constraints: string[];
+  freeConstraintText?: string;
+  autonomyMode: 'SUPERVISED' | 'SEMI_AUTONOMOUS' | 'AUTONOMOUS';
+  autoStart: boolean;
+  scope?: string[];
+  template?: 'domain_infra' | 'news_narrative' | 'software_cve' | 'blank';
+  initialTarget?: string;
+}
+
 export function NewInvestigationModal({
   open,
   onClose,
@@ -264,51 +286,90 @@ export function NewInvestigationModal({
 }: {
   open: boolean;
   onClose: () => void;
-  onCreateInvestigation: (payload: {
-    title: string;
-    objective: string;
-    scope: string[];
-    template: 'domain_infra' | 'news_narrative' | 'software_cve' | 'blank';
-    initialTarget: string;
-  }) => Promise<void>;
+  onCreateInvestigation: (payload: CreateInvestigationFormPayload) => Promise<void>;
 }) {
-  const [title, setTitle] = useState('');
   const [objective, setObjective] = useState('');
+  const [selectedConstraints, setSelectedConstraints] = useState<string[]>([]);
+  const [freeConstraintText, setFreeConstraintText] = useState('');
+  const [title, setTitle] = useState('');
+  const [autonomyMode, setAutonomyMode] = useState<'SUPERVISED' | 'SEMI_AUTONOMOUS' | 'AUTONOMOUS'>(
+    'SEMI_AUTONOMOUS'
+  );
+  const [autoStart, setAutoStart] = useState(true);
+
+  // Advanced manual workflow fallback
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [manualMode, setManualMode] = useState(false);
   const [target, setTarget] = useState('');
   const [template, setTemplate] = useState<
     'domain_infra' | 'news_narrative' | 'software_cve' | 'blank'
   >('domain_infra');
+
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   if (!open) return null;
 
+  const toggleConstraint = (item: string) => {
+    setSelectedConstraints((prev) =>
+      prev.includes(item) ? prev.filter((c) => c !== item) : [...prev, item]
+    );
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || !objective.trim()) {
-      setFormError('Judul dan objektif investigasi wajib diisi.');
+    if (objective.trim().length < 3) {
+      setFormError('Objektif investigasi wajib diisi (minimal 3 karakter).');
       return;
     }
+    if (manualMode && title.trim().length < 2) {
+      setFormError('Pada mode manual, judul investigasi wajib diisi.');
+      return;
+    }
+
     setFormError(null);
     setSubmitting(true);
     try {
-      await onCreateInvestigation({
-        title: title.trim(),
-        objective: objective.trim(),
-        scope:
-          template === 'domain_infra'
-            ? ['DNS', 'RDAP', 'Arsip Wayback']
-            : template === 'news_narrative'
-              ? ['Berita GDELT', 'Narasi Media']
-              : template === 'software_cve'
-                ? ['Registri Paket', 'CVE OSV']
-                : ['Umum'],
-        template,
-        initialTarget: target.trim() || 'example.org',
-      });
+      await onCreateInvestigation(
+        manualMode
+          ? {
+              mode: 'manual',
+              title: title.trim(),
+              objective: objective.trim(),
+              constraints: selectedConstraints,
+              freeConstraintText: freeConstraintText.trim() || undefined,
+              autonomyMode,
+              autoStart: false,
+              scope:
+                selectedConstraints.length > 0
+                  ? selectedConstraints
+                  : template === 'domain_infra'
+                    ? ['DNS', 'RDAP', 'Arsip Wayback']
+                    : template === 'news_narrative'
+                      ? ['Berita GDELT', 'Narasi Media']
+                      : template === 'software_cve'
+                        ? ['Registri Paket', 'CVE OSV']
+                        : ['Umum'],
+              template,
+              initialTarget: target.trim() || 'example.org',
+            }
+          : {
+              mode: 'ai_dynamic',
+              title: title.trim() || undefined,
+              objective: objective.trim(),
+              constraints: selectedConstraints,
+              freeConstraintText: freeConstraintText.trim() || undefined,
+              autonomyMode,
+              autoStart,
+            }
+      );
       setTitle('');
       setObjective('');
+      setSelectedConstraints([]);
+      setFreeConstraintText('');
       setTarget('');
+      setManualMode(false);
+      setAdvancedOpen(false);
       onClose();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Gagal membuat investigasi.');
@@ -323,15 +384,26 @@ export function NewInvestigationModal({
       onClick={onClose}
       role="dialog"
       aria-modal="true"
-      aria-label="Buat Investigasi Baru"
+      aria-label="Buat Investigasi Dinamis Berbasis AI"
     >
       <form
         onSubmit={handleSubmit}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-lg bg-[#0E141C] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden"
+        className="w-full max-w-xl bg-[#0E141C] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-100">Buat Investigasi Baru</h2>
+        <div className="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between shrink-0">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              {manualMode
+                ? 'Investigasi Baru (Workflow Manual · Lanjutan)'
+                : 'Investigasi Baru Berbasis Strategi AI'}
+            </h2>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {manualMode
+                ? 'Mulai dari templat atau kanvas kosong untuk menyusun simpul manual.'
+                : 'Masukkan objektif dan batasan. OpenSignal akan memilih sumber, menyusun workflow, dan beradaptasi otomatis.'}
+            </p>
+          </div>
           <button
             type="button"
             onClick={onClose}
@@ -342,7 +414,7 @@ export function NewInvestigationModal({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto">
           {formError && (
             <div className="text-xs text-rose-300 bg-rose-950/40 border border-rose-900/60 rounded-lg px-3 py-2">
               {formError}
@@ -350,73 +422,177 @@ export function NewInvestigationModal({
           )}
 
           <div className="space-y-1.5">
-            <label htmlFor="modal-inv-title" className="block text-xs font-medium text-slate-300">
-              Judul investigasi
-            </label>
-            <input
-              id="modal-inv-title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Mis. Audit Infrastruktur Domain cloudflare.com"
-              className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="modal-inv-obj" className="block text-xs font-medium text-slate-300">
-              Objektif riset
+            <label htmlFor="modal-inv-obj" className="block text-xs font-medium text-slate-200">
+              Objektif Investigasi <span className="text-cyan-400">*</span>
             </label>
             <textarea
               id="modal-inv-obj"
               rows={3}
               value={objective}
               onChange={(e) => setObjective(e.target.value)}
-              placeholder="Jelaskan target publik, pertanyaan riset, dan cakupan sumber..."
+              placeholder="Contoh: Telusuri infrastruktur domain cloudflare.com, sertifikat TLS, IP/ASN terkait, serta kerentanan atau advisori keamanan terbaru."
               className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-slate-200">
+              Batasan &amp; Cakupan Investigasi
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {PRESET_CONSTRAINTS.map((item) => {
+                const active = selectedConstraints.includes(item);
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => toggleConstraint(item)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                      active
+                        ? 'bg-cyan-950/50 border-cyan-600/80 text-cyan-200'
+                        : 'bg-[#141D28] border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {item}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              aria-label="Batasan tambahan bebas"
+              value={freeConstraintText}
+              onChange={(e) => setFreeConstraintText(e.target.value)}
+              placeholder="Batasan tambahan (opsional, mis. hanya domain .org, jangan akses URL langsung)"
+              className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-500"
             />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <label htmlFor="modal-inv-tpl" className="block text-xs font-medium text-slate-300">
-                Templat alur kerja
+              <label htmlFor="modal-inv-title" className="block text-xs font-medium text-slate-300">
+                Judul investigasi {manualMode ? '*' : '(opsional)'}
+              </label>
+              <input
+                id="modal-inv-title"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder={
+                  manualMode
+                    ? 'Mis. Audit Infrastruktur Manual'
+                    : 'Otomatis dibuat oleh AI jika dikosongkan'
+                }
+                className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="modal-inv-autonomy" className="block text-xs font-medium text-slate-300">
+                Mode otonomi cabang dinamis
               </label>
               <select
-                id="modal-inv-tpl"
-                value={template}
+                id="modal-inv-autonomy"
+                value={autonomyMode}
                 onChange={(e) =>
-                  setTemplate(
-                    e.target.value as
-                      | 'domain_infra'
-                      | 'news_narrative'
-                      | 'software_cve'
-                      | 'blank'
+                  setAutonomyMode(
+                    e.target.value as 'SUPERVISED' | 'SEMI_AUTONOMOUS' | 'AUTONOMOUS'
                   )
                 }
                 className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
               >
-                <option value="domain_infra">Infrastruktur Domain &amp; Arsip</option>
-                <option value="news_narrative">Berita &amp; Narasi (GDELT)</option>
-                <option value="software_cve">Paket &amp; Kerentanan (OSV)</option>
-                <option value="blank">Kanvas Kosong</option>
+                <option value="SEMI_AUTONOMOUS">Semi-Otonom (rekomendasi)</option>
+                <option value="SUPERVISED">Terawasi (minta persetujuan tiap cabang)</option>
+                <option value="AUTONOMOUS">Otonom (perluasan cabang otomatis)</option>
               </select>
             </div>
-            <div className="space-y-1.5">
-              <label htmlFor="modal-inv-target" className="block text-xs font-medium text-slate-300">
-                Target awal
-              </label>
+          </div>
+
+          {!manualMode && (
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
               <input
-                id="modal-inv-target"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-                placeholder="example.org / lodash"
-                className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                type="checkbox"
+                checked={autoStart}
+                onChange={(e) => setAutoStart(e.target.checked)}
+                className="rounded border-slate-700 bg-[#141D28] text-cyan-500 focus:ring-cyan-500"
               />
-            </div>
+              <span>Langsung jalankan eksekusi LangGraph setelah AI menyusun workflow</span>
+            </label>
+          )}
+
+          {/* Advanced Manual Workflow Section (Collapsed by default) */}
+          <div className="pt-2 border-t border-slate-800/80">
+            <button
+              type="button"
+              onClick={() => setAdvancedOpen((v) => !v)}
+              className="text-xs font-medium text-slate-400 hover:text-cyan-300 flex items-center justify-between w-full py-1"
+            >
+              <span>Opsi Lanjutan: Workflow Manual / Templat Statis</span>
+              <span className="text-[11px] font-mono">{advancedOpen ? 'Tutup ▲' : 'Buka ▼'}</span>
+            </button>
+
+            {advancedOpen && (
+              <div className="mt-2.5 p-3 rounded-lg border border-slate-800 bg-[#0B1017] space-y-3">
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={manualMode}
+                    onChange={(e) => setManualMode(e.target.checked)}
+                    className="rounded border-slate-700 bg-[#141D28] text-cyan-500 focus:ring-cyan-500"
+                  />
+                  <span>Gunakan mode Workflow Manual (lewati penyusunan otomatis AI)</span>
+                </label>
+
+                {manualMode && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="modal-inv-tpl"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Templat alur kerja
+                      </label>
+                      <select
+                        id="modal-inv-tpl"
+                        value={template}
+                        onChange={(e) =>
+                          setTemplate(
+                            e.target.value as
+                              | 'domain_infra'
+                              | 'news_narrative'
+                              | 'software_cve'
+                              | 'blank'
+                          )
+                        }
+                        className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-2.5 py-2 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+                      >
+                        <option value="domain_infra">Infrastruktur Domain &amp; Arsip</option>
+                        <option value="news_narrative">Berita &amp; Narasi (GDELT)</option>
+                        <option value="software_cve">Paket &amp; Kerentanan (OSV)</option>
+                        <option value="blank">Kanvas Kosong</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="modal-inv-target"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        Target awal
+                      </label>
+                      <input
+                        id="modal-inv-target"
+                        value={target}
+                        onChange={(e) => setTarget(e.target.value)}
+                        placeholder="example.org / lodash"
+                        className="w-full bg-[#141D28] border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-end gap-2 bg-[#0B1017]">
+        <div className="px-5 py-3.5 border-t border-slate-800 flex items-center justify-end gap-2 bg-[#0B1017] shrink-0">
           <button
             type="button"
             onClick={onClose}
@@ -430,10 +606,21 @@ export function NewInvestigationModal({
             className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>{submitting ? 'Membuat...' : 'Buat Investigasi'}</span>
+            <span>
+              {submitting
+                ? manualMode
+                  ? 'Membuat...'
+                  : 'Menyusun Strategi AI...'
+                : manualMode
+                  ? 'Buat Workflow Manual'
+                  : autoStart
+                    ? 'Analisis & Jalankan Otomatis (AI)'
+                    : 'Susun Strategi AI'}
+            </span>
           </button>
         </div>
       </form>
     </div>
   );
 }
+

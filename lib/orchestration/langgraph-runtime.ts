@@ -4,16 +4,27 @@ import { invokeGroqStructuredAgent } from '@/lib/agents/groq-client';
 import {
   buildAnalystSystemPrompt,
   buildAuditorSystemPrompt,
+  buildEvaluativeReportSystemPrompt,
   buildReconSystemPrompt,
   formatEvidenceEnvelopeForAgent,
 } from '@/lib/agents/prompts';
-import { AnalystOutputSchema, AuditorOutputSchema, ReconPlanSchema } from '@/lib/agents/schemas';
+import {
+  AnalystOutputSchema,
+  AuditorOutputSchema,
+  EvaluativeReportSchema,
+  ReconPlanSchema,
+} from '@/lib/agents/schemas';
+import {
+  CONNECTOR_TO_NODE_TYPE,
+  evaluateAdaptiveStrategyWithAI,
+} from '@/lib/agents/strategy-planner';
 import { executeConnector, type DnsLookupFn } from '@/lib/connectors/engine';
 import { CONNECTOR_MAP } from '@/lib/connectors/registry';
 import { getRepository } from '@/lib/db/sqlite';
 import { normalizeEntityCanonical } from '@/lib/opensignal/analytics';
-import { NODE_LIBRARY } from '@/lib/opensignal/node-library';
+import { NODE_LIBRARY, NODE_LIBRARY_MAP } from '@/lib/opensignal/node-library';
 import { sha256Hash } from '@/lib/opensignal/security';
+import { isConnectionValid } from '@/lib/opensignal/workflow-rules';
 import { validateWorkflowBlueprint } from '@/lib/opensignal/workflow-validation';
 import type {
   AgentRunRecord,
@@ -50,6 +61,7 @@ export interface RunTestOverrides {
     rationale: string;
     params: Record<string, unknown>;
     action_type?: BranchProposalAction;
+    isNewTarget?: boolean;
   }>;
   customTaskExecutor?: (
     node: WorkflowNode,
@@ -125,6 +137,10 @@ const InvestigationGraphAnnotation = Annotation.Root({
     default: () => [],
   }),
   pendingApprovalProposals: Annotation<BranchProposalRecord[]>({
+    reducer: (_cur, next) => next,
+    default: () => [],
+  }),
+  queuedAutoBranchNodes: Annotation<WorkflowNode[]>({
     reducer: (_cur, next) => next,
     default: () => [],
   }),
@@ -515,6 +531,41 @@ async function executeSingleNodeCore(params: {
       payload: { role: 'recon' },
     });
 
+    if (
+      config.plannedBy === 'ai_groq' &&
+      typeof config.strategySummary === 'string' &&
+      config.strategySummary.trim().length > 0
+    ) {
+      const summary = config.strategySummary.trim();
+      emitRunEvent({
+        runId,
+        investigationId,
+        eventType: 'AGENT_COMPLETED',
+        taskId: taskRecord.id,
+        blueprintNodeId: node.id,
+        payload: { role: 'recon', prePlanned: true, tokens: 0 },
+      });
+      recordRunLog(
+        investigationId,
+        runId,
+        'SUCCESS',
+        'Agen 01: Recon Agent',
+        `Mengaktifkan strategi AI terencana: ${summary.slice(0, 160)}`,
+        undefined,
+        taskRecord.id,
+        node.id
+      );
+      return {
+        status: 'COMPLETED',
+        outputPreview: summary.slice(0, 160),
+        evidenceCount: 0,
+        provenanceSource: 'Strategi AI Terencana',
+        connectorCallsDelta: 0,
+        tokensDelta: 0,
+        newEvidenceIds: [],
+      };
+    }
+
     const startStr = new Date().toISOString();
     const res = await invokeGroqStructuredAgent({
       role: 'recon',
@@ -523,6 +574,7 @@ async function executeSingleNodeCore(params: {
         objective: bundle.investigation.objective,
         scope: bundle.investigation.scope,
         config,
+        existing_entities_count: bundle.entities.filter((e) => !e.is_demo).length,
       }),
       schema: ReconPlanSchema,
     });
@@ -579,8 +631,38 @@ async function executeSingleNodeCore(params: {
     };
   }
 
+  const selectDiverseEvidence = (items: EvidenceRecord[], maxItems = 32): EvidenceRecord[] => {
+    if (items.length <= maxItems) return items;
+    const picked: EvidenceRecord[] = [];
+    const seenIds = new Set<string>();
+    const bySource = new Map<string, EvidenceRecord[]>();
+    for (const ev of items) {
+      const list = bySource.get(ev.provenance.source_id) ?? [];
+      list.push(ev);
+      bySource.set(ev.provenance.source_id, list);
+    }
+    // First pass: ensure broad representation from earliest & latest items per source
+    for (const list of bySource.values()) {
+      for (const candidate of [list[0], list[list.length - 1]]) {
+        if (candidate && !seenIds.has(candidate.id) && picked.length < maxItems) {
+          seenIds.add(candidate.id);
+          picked.push(candidate);
+        }
+      }
+    }
+    // Second pass: fill remaining slots from newest items
+    for (let i = items.length - 1; i >= 0 && picked.length < maxItems; i--) {
+      const ev = items[i];
+      if (!seenIds.has(ev.id)) {
+        seenIds.add(ev.id);
+        picked.push(ev);
+      }
+    }
+    return picked;
+  };
+
   if (nodeType === 'intel_analyst') {
-    const evInput = bundle.evidence.filter((e) => !e.is_demo).slice(0, 18);
+    const evInput = selectDiverseEvidence(bundle.evidence.filter((e) => !e.is_demo), 32);
     if (evInput.length === 0) {
       return {
         status: 'PARTIALLY_COMPLETED',
@@ -615,7 +697,7 @@ async function executeSingleNodeCore(params: {
     const res = await invokeGroqStructuredAgent({
       role: 'analyst',
       systemPrompt: buildAnalystSystemPrompt(),
-      userPayload: `Objektif: ${bundle.investigation.objective}\n\n${evidenceBlock}`,
+      userPayload: `Objektif: ${bundle.investigation.objective}\nBatasan/Cakupan: ${bundle.investigation.scope.join(', ') || '-'}\n\n${evidenceBlock}`,
       schema: AnalystOutputSchema,
     });
 
@@ -646,7 +728,11 @@ async function executeSingleNodeCore(params: {
         if (cited.length === 0) continue;
         const canonical = normalizeEntityCanonical(ent.entity_type, ent.canonical_value);
         const entId = `ent-${sha256Hash(`${investigationId}:${ent.entity_type}:${canonical}`).slice(0, 12)}`;
+        canonicalToId.set(canonical, entId);
+        canonicalToId.set(canonical.toLowerCase(), entId);
         canonicalToId.set(ent.canonical_value, entId);
+        canonicalToId.set(ent.canonical_value.trim().toLowerCase(), entId);
+        canonicalToId.set(ent.display_name.trim().toLowerCase(), entId);
         repo.upsertEntity({
           id: entId,
           investigation_id: investigationId,
@@ -663,8 +749,12 @@ async function executeSingleNodeCore(params: {
 
       for (const rel of res.data.relationships) {
         const cited = rel.evidence_ids.filter((id) => validEvIds.has(id));
-        const sId = canonicalToId.get(rel.source_canonical);
-        const tId = canonicalToId.get(rel.target_canonical);
+        const sId =
+          canonicalToId.get(rel.source_canonical) ??
+          canonicalToId.get(rel.source_canonical.trim().toLowerCase());
+        const tId =
+          canonicalToId.get(rel.target_canonical) ??
+          canonicalToId.get(rel.target_canonical.trim().toLowerCase());
         if (!sId || !tId || cited.length === 0) continue;
         repo.upsertRelationship({
           id: `rel-${sha256Hash(`${sId}:${tId}:${rel.relationship_type}`).slice(0, 12)}`,
@@ -733,9 +823,12 @@ async function executeSingleNodeCore(params: {
   }
 
   if (nodeType === 'intel_auditor') {
-    const claimsToAudit = bundle.claims;
-    const evInput = bundle.evidence.slice(0, 15);
-    const latestAnalystRun = [...bundle.agentRuns].reverse().find((r) => r.agent_role === 'analyst' && r.output_json);
+    const claimsToAudit = bundle.claims.filter((c) => !c.is_demo);
+    const nonDemoEv = bundle.evidence.filter((e) => !e.is_demo);
+    const evInput = selectDiverseEvidence(nonDemoEv.length > 0 ? nonDemoEv : bundle.evidence, 32);
+    const latestAnalystRun = [...bundle.agentRuns]
+      .sort((a, b) => b.start_time.localeCompare(a.start_time))
+      .find((r) => r.agent_role === 'analyst' && r.output_json);
 
     emitRunEvent({
       runId,
@@ -759,7 +852,7 @@ async function executeSingleNodeCore(params: {
     const res = await invokeGroqStructuredAgent({
       role: 'auditor',
       systemPrompt: buildAuditorSystemPrompt(),
-      userPayload: `Temuan Analyst:\n${JSON.stringify(latestAnalystRun?.output_json || { claims: claimsToAudit })}\n\n${evidenceBlock}`,
+      userPayload: `Objektif: ${bundle.investigation.objective}\nBatasan/Cakupan: ${bundle.investigation.scope.join(', ') || '-'}\nTemuan Analyst:\n${JSON.stringify(latestAnalystRun?.output_json || { claims: claimsToAudit })}\n\n${evidenceBlock}`,
       schema: AuditorOutputSchema,
     });
 
@@ -827,6 +920,145 @@ async function executeSingleNodeCore(params: {
     };
   }
 
+  if (nodeType === 'intel_report') {
+    const nonDemoEv = bundle.evidence.filter((e) => !e.is_demo);
+    const evInput = selectDiverseEvidence(nonDemoEv.length > 0 ? nonDemoEv : bundle.evidence, 28);
+    const sortedRuns = [...bundle.agentRuns].sort((a, b) =>
+      b.start_time.localeCompare(a.start_time)
+    );
+    const latestAnalyst = sortedRuns.find(
+      (r) => r.agent_role === 'analyst' && r.output_json && !r.output_json.evaluative_report
+    );
+    const latestAuditor = sortedRuns.find(
+      (r) => r.agent_role === 'auditor' && r.output_json && !r.output_json.evaluative_report
+    );
+    const claimsList = (bundle.claims.filter((c) => !c.is_demo).length > 0
+      ? bundle.claims.filter((c) => !c.is_demo)
+      : bundle.claims
+    ).slice(0, 18);
+
+    const startStr = new Date().toISOString();
+    if (evInput.length > 0 || claimsList.length > 0) {
+      emitRunEvent({
+        runId,
+        investigationId,
+        eventType: 'AGENT_STARTED',
+        taskId: taskRecord.id,
+        blueprintNodeId: node.id,
+        payload: { role: 'auditor', phase: 'intel_report' },
+      });
+
+      const evidenceBlock = formatEvidenceEnvelopeForAgent(
+        evInput.map((e) => ({
+          id: e.id,
+          source: e.provenance.source_name,
+          url: e.provenance.source_url,
+          collected_at: e.provenance.collected_at,
+          excerpt: e.excerpt.slice(0, 320),
+        }))
+      );
+
+      const res = await invokeGroqStructuredAgent({
+        role: 'auditor',
+        systemPrompt: buildEvaluativeReportSystemPrompt(),
+        userPayload: JSON.stringify({
+          objective: bundle.investigation.objective,
+          constraints: bundle.investigation.scope,
+          claims: claimsList.map((c) => ({
+            assertion: c.assertion,
+            epistemic_status: c.epistemic_status,
+            verification_status: c.verification_status,
+            confidence: c.confidence,
+            auditor_notes: c.auditor_notes ?? null,
+          })),
+          analyst_patterns: latestAnalyst?.output_json?.observed_patterns ?? [],
+          unresolved_questions: latestAnalyst?.output_json?.unresolved_questions ?? [],
+          auditor_assessment: latestAuditor?.output_json?.overall_assessment ?? null,
+          auditor_contradictions: latestAuditor?.output_json?.contradictions ?? [],
+          failed_connectors: bundle.connectorRuns
+            .filter((cr) => cr.execution_status !== 'COMPLETED' || cr.collection_count === 0)
+            .map((cr) => ({
+              connector_id: cr.connector_id,
+              status: cr.execution_status,
+              error: cr.error_details,
+            })),
+          evidence_envelope: evidenceBlock,
+        }),
+        schema: EvaluativeReportSchema,
+      });
+
+      if (res.ok && res.data) {
+        repo.insertAgentRun({
+          id: `arun-${crypto.randomUUID().slice(0, 12)}`,
+          investigation_id: investigationId,
+          agent_role: 'auditor',
+          model: res.model,
+          start_time: startStr,
+          end_time: new Date().toISOString(),
+          execution_status: res.status,
+          token_usage: res.tokenUsage,
+          input_reference: 'intel_report_synthesis',
+          output_reference: `${res.data.analytical_paragraphs.length} paragraf evaluatif`,
+          output_json: {
+            evaluative_report: res.data,
+            generated_by: 'intel_report',
+          },
+          error_message: null,
+        });
+
+        emitRunEvent({
+          runId,
+          investigationId,
+          eventType: 'AGENT_COMPLETED',
+          taskId: taskRecord.id,
+          blueprintNodeId: node.id,
+          payload: { role: 'auditor', model: res.model, tokens: res.tokenUsage.total_tokens },
+        });
+
+        recordRunLog(
+          investigationId,
+          runId,
+          'SUCCESS',
+          node.data.label,
+          `Sintesis laporan evaluatif selesai (${res.data.analytical_paragraphs.length} paragraf dengan stabilo temuan kunci).`,
+          undefined,
+          taskRecord.id,
+          node.id
+        );
+
+        return {
+          status: 'COMPLETED',
+          outputPreview: `Laporan evaluatif AI siap (${res.data.analytical_paragraphs.length} paragraf analitis).`,
+          evidenceCount: claimsList.length,
+          provenanceSource: `Groq (${res.model})`,
+          connectorCallsDelta: 0,
+          tokensDelta: res.tokenUsage.total_tokens,
+          newEvidenceIds: [],
+        };
+      }
+    }
+
+    recordRunLog(
+      investigationId,
+      runId,
+      'INFO',
+      node.data.label,
+      `Laporan evaluatif disusun secara deterministik (${claimsList.length} klaim, ${evInput.length} bukti).`,
+      undefined,
+      taskRecord.id,
+      node.id
+    );
+
+    return {
+      status: 'COMPLETED',
+      outputPreview: `Laporan evaluatif deterministik disinkronkan (${claimsList.length} klaim).`,
+      evidenceCount: claimsList.length,
+      connectorCallsDelta: 0,
+      tokensDelta: 0,
+      newEvidenceIds: [],
+    };
+  }
+
   // D. Other Intelligence / Storage Nodes (deterministic sync)
   const extracted = deterministicEntityExtract(investigationId, bundle.evidence);
   if (nodeType === 'intel_resolver' || nodeType === 'store_entity') {
@@ -855,104 +1087,158 @@ async function executeSingleNodeCore(params: {
   };
 }
 
-function buildAdaptiveBranchCandidates(params: {
+async function buildAdaptiveBranchCandidates(params: {
   runId: string;
   investigationId: string;
   stages: WorkflowNode[][];
-}): Array<{
-  connector_id: string;
-  label: string;
-  rationale: string;
-  params: Record<string, unknown>;
-  action_type: BranchProposalAction;
-  isNewTarget?: boolean;
-}> {
-  const { runId, investigationId, stages } = params;
-  const overrides = runTestOverrides.get(runId);
-  if (overrides?.syntheticProposals && overrides.syntheticProposals.length > 0) {
-    return overrides.syntheticProposals.map((p) => ({
-      ...p,
-      action_type: p.action_type ?? 'ADD_CONNECTOR_TASK',
-      isNewTarget: true,
-    }));
-  }
-
-  const repo = getRepository();
-  const bundle = repo.getInvestigationBundle(investigationId);
-  if (!bundle) return [];
-
-  const existingConnectorSignatures = new Set<string>();
-  for (const s of stages) {
-    for (const n of s) {
-      if (n.data.connectorId) {
-        existingConnectorSignatures.add(`${n.data.connectorId}:${JSON.stringify(n.data.config || {})}`);
-      }
-    }
-  }
-
-  const existingProposals = repo.listBranchProposals(investigationId, runId);
-  const seenProposalConnectors = new Set(existingProposals.map((p) => `${p.connector_id}:${JSON.stringify(p.params)}`));
-
-  const candidates: Array<{
+  round: number;
+}): Promise<{
+  usedAI: boolean;
+  model: string;
+  tokensUsed: number;
+  explorationPhase: 'BROAD_OVERVIEW' | 'TARGETED_DEEP_DIVE' | 'QUESTION_SYNTHESIS';
+  strategyMode: string;
+  adaptationReason: string;
+  candidates: Array<{
     connector_id: string;
     label: string;
     rationale: string;
     params: Record<string, unknown>;
     action_type: BranchProposalAction;
     isNewTarget?: boolean;
-  }> = [];
-
-  // Check Auditor recommended follow-up first
-  const latestAuditor = [...bundle.agentRuns].reverse().find((r) => r.agent_role === 'auditor' && r.output_json);
-  const followups = Array.isArray(latestAuditor?.output_json?.recommended_followup)
-    ? (latestAuditor!.output_json!.recommended_followup as unknown[]).filter(
-        (x): x is string => typeof x === 'string' && x.trim().length > 2
-      )
-    : [];
-
-  for (const q of followups.slice(0, 2)) {
-    const looksLikeDomain = /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(q.trim());
-    const connId = looksLikeDomain ? 'public_rdap' : 'gdelt_doc';
-    const p = looksLikeDomain ? { target: q.trim() } : { query: q.trim(), maxRecords: 6 };
-    const sig = `${connId}:${JSON.stringify(p)}`;
-    if (!seenProposalConnectors.has(sig) && !existingConnectorSignatures.has(sig)) {
-      candidates.push({
-        connector_id: connId,
-        label: looksLikeDomain ? `RDAP Tindak Lanjut (${q.trim()})` : `Pencarian Lanjutan GDELT`,
-        rationale: `Tindak lanjut celah bukti yang direkomendasikan Auditor Agent: ${q.trim()}`,
-        params: p,
-        action_type: 'FOLLOWUP_QUERY',
-        isNewTarget: true,
-      });
-    }
+  }>;
+}> {
+  const { runId, investigationId, stages, round } = params;
+  const overrides = runTestOverrides.get(runId);
+  if (overrides?.syntheticProposals && overrides.syntheticProposals.length > 0) {
+    return {
+      usedAI: false,
+      model: 'synthetic',
+      tokensUsed: 0,
+      explorationPhase: round <= 1 ? 'TARGETED_DEEP_DIVE' : 'QUESTION_SYNTHESIS',
+      strategyMode: 'EXPAND_LEADS',
+      adaptationReason: 'Menggunakan usulan cabang sintetis pengujian.',
+      candidates: overrides.syntheticProposals.map((p) => ({
+        ...p,
+        action_type: p.action_type ?? 'ADD_CONNECTOR_TASK',
+        isNewTarget: p.isNewTarget ?? (p.connector_id === 'public_url_fetch'),
+      })),
+    };
   }
 
-  // Deterministic enrichment from discovered DOMAIN/IP entities
-  if (candidates.length === 0) {
-    const domainEnt = bundle.entities.find((e) => !e.is_demo && e.entity_type === 'DOMAIN');
-    if (domainEnt) {
-      const p = { domain: domainEnt.canonical_value, limit: 10 };
-      const sig = `ctlogs_dev:${JSON.stringify(p)}`;
-      if (!seenProposalConnectors.has(sig) && !existingConnectorSignatures.has(sig)) {
-        candidates.push({
-          connector_id: 'ctlogs_dev',
-          label: `Sertifikat CT (${domainEnt.canonical_value})`,
-          rationale: `Entitas domain '${domainEnt.canonical_value}' ditemukan; periksa riwayat sertifikat CT Logs.`,
-          params: p,
-          action_type: 'ADD_CONNECTOR_TASK',
-          isNewTarget: false,
-        });
-      }
-    }
+  const repo = getRepository();
+  const bundle = repo.getInvestigationBundle(investigationId);
+  if (!bundle) {
+    return {
+      usedAI: false,
+      model: 'none',
+      tokensUsed: 0,
+      explorationPhase: 'QUESTION_SYNTHESIS',
+      strategyMode: 'CONCLUDE',
+      adaptationReason: 'Bundel investigasi tidak ditemukan.',
+      candidates: [],
+    };
   }
 
-  return candidates.slice(0, 2);
+  const existingProposals = repo.listBranchProposals(investigationId, runId);
+  const evalRes = await evaluateAdaptiveStrategyWithAI({
+    bundle,
+    stages,
+    existingProposals,
+    round,
+  });
+
+  return {
+    usedAI: evalRes.usedAI,
+    model: evalRes.model,
+    tokensUsed: evalRes.tokensUsed,
+    explorationPhase: evalRes.explorationPhase,
+    strategyMode: evalRes.strategyMode,
+    adaptationReason: evalRes.adaptationReason,
+    candidates: evalRes.shouldContinue ? evalRes.candidates : [],
+  };
+}
+
+function buildDynamicFollowUpStages(
+  acqNodes: WorkflowNode[],
+  nextRound: number,
+  simpleTestMode: boolean
+): WorkflowNode[][] {
+  if (simpleTestMode || acqNodes.length === 0) {
+    return [acqNodes];
+  }
+
+  const suffix = crypto.randomUUID().slice(0, 6);
+  const normMeta = NODE_LIBRARY_MAP.get('proc_normalizer')!;
+  const analystMeta = NODE_LIBRARY_MAP.get('intel_analyst')!;
+  const auditorMeta = NODE_LIBRARY_MAP.get('intel_auditor')!;
+
+  const normNode: WorkflowNode = {
+    id: `n-dyn-norm-r${nextRound}-${suffix}`,
+    type: 'osintNode',
+    position: { x: 648, y: 120 },
+    data: {
+      nodeType: 'proc_normalizer',
+      label: `Normalisasi (Putaran ${nextRound})`,
+      category: 'processing',
+      status: 'IDLE',
+      config: { isolatePromptInjection: true },
+    },
+  };
+
+  const analystNode: WorkflowNode = {
+    id: `n-dyn-analyst-r${nextRound}-${suffix}`,
+    type: 'osintNode',
+    position: { x: 344, y: 400 },
+    data: {
+      nodeType: 'intel_analyst',
+      label: `${analystMeta.label} (Putaran ${nextRound})`,
+      category: 'intelligence',
+      agentRole: 'analyst',
+      status: 'IDLE',
+      config: { strictEvidenceCitations: true },
+    },
+  };
+
+  const auditorNode: WorkflowNode = {
+    id: `n-dyn-auditor-r${nextRound}-${suffix}`,
+    type: 'osintNode',
+    position: { x: 648, y: 400 },
+    data: {
+      nodeType: 'intel_auditor',
+      label: `${auditorMeta.label} (Putaran ${nextRound})`,
+      category: 'intelligence',
+      agentRole: 'auditor',
+      status: 'IDLE',
+      config: { challengeClaims: true },
+    },
+  };
+
+  const reportMeta = NODE_LIBRARY_MAP.get('intel_report')!;
+  const reportNode: WorkflowNode = {
+    id: `n-dyn-report-r${nextRound}-${suffix}`,
+    type: 'osintNode',
+    position: { x: 648, y: 560 },
+    data: {
+      nodeType: 'intel_report',
+      label: `${reportMeta.label} (Putaran ${nextRound})`,
+      category: 'intelligence',
+      status: 'IDLE',
+      config: { includeContradictions: true },
+    },
+  };
+
+  void normMeta;
+  return [acqNodes, [normNode], [analystNode], [auditorNode], [reportNode]];
 }
 
 function proposalToWorkflowNode(proposal: BranchProposalRecord, suffix: string): WorkflowNode {
-  const libMatch = NODE_LIBRARY.find(
-    (n) => n.category === 'acquisition' && n.connectorId === proposal.connector_id
-  );
+  const mappedNodeType = CONNECTOR_TO_NODE_TYPE[proposal.connector_id];
+  const libMatch = mappedNodeType
+    ? NODE_LIBRARY_MAP.get(mappedNodeType)
+    : NODE_LIBRARY.find(
+        (n) => n.category === 'acquisition' && n.connectorId === proposal.connector_id
+      );
   const fallbackNodeType = libMatch?.type ?? 'acq_url';
   const primitiveConfig: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(proposal.params || {})) {
@@ -1002,12 +1288,19 @@ function buildCompiledGraph() {
       }
 
       if (state.stageCursor === 0 || state.adaptiveEvaluatedRound < state.currentRound) {
+        const explorationPhase =
+          state.currentRound <= 1
+            ? 'BROAD_OVERVIEW'
+            : state.currentRound === 2
+              ? 'TARGETED_DEEP_DIVE'
+              : 'QUESTION_SYNTHESIS';
         emitRunEvent({
           runId: state.runId,
           investigationId: state.investigationId,
           eventType: 'ROUND_STARTED',
           payload: {
             round: state.currentRound,
+            explorationPhase,
             stageIndex: state.stageCursor,
             nodeCount: stageNodes.length,
           },
@@ -1215,18 +1508,31 @@ function buildCompiledGraph() {
         };
       }
 
-      const candidates = buildAdaptiveBranchCandidates({
+      const overrides = runTestOverrides.get(state.runId);
+      const evalResult = await buildAdaptiveBranchCandidates({
         runId: state.runId,
         investigationId: state.investigationId,
         stages: state.stages,
+        round: state.currentRound,
       });
 
-      if (candidates.length === 0) {
+      recordRunLog(
+        state.investigationId,
+        state.runId,
+        evalResult.candidates.length > 0 ? 'INFO' : 'SUCCESS',
+        evalResult.usedAI ? `Adaptasi Strategi AI (${evalResult.strategyMode})` : 'Adaptasi Strategi',
+        evalResult.adaptationReason,
+        evalResult.usedAI ? `Model: ${evalResult.model}` : undefined
+      );
+
+      if (evalResult.candidates.length === 0) {
         return {
           terminatedReason: 'NO_FURTHER_BRANCHES',
           finalStatus: 'COMPLETED' as const,
           adaptiveEvaluatedRound: state.currentRound,
           pendingApprovalProposals: [],
+          queuedAutoBranchNodes: [],
+          tokensUsed: evalResult.tokensUsed,
         };
       }
 
@@ -1234,7 +1540,7 @@ function buildCompiledGraph() {
       const pendingProposals: BranchProposalRecord[] = [];
       const now = new Date().toISOString();
 
-      for (const cand of candidates) {
+      for (const cand of evalResult.candidates) {
         const decisionMode = classifyProposalAction({
           autonomyMode: state.autonomyMode,
           connectorId: cand.connector_id,
@@ -1246,7 +1552,7 @@ function buildCompiledGraph() {
           id: propId,
           run_id: state.runId,
           investigation_id: state.investigationId,
-          proposed_by: 'policy',
+          proposed_by: evalResult.usedAI ? 'recon' : 'policy',
           action_type: cand.action_type,
           connector_id: cand.connector_id,
           label: cand.label,
@@ -1262,7 +1568,12 @@ function buildCompiledGraph() {
           runId: state.runId,
           investigationId: state.investigationId,
           eventType: 'PROPOSAL_CREATED',
-          payload: { proposal },
+          payload: {
+            proposal,
+            explorationPhase: evalResult.explorationPhase,
+            strategyMode: evalResult.strategyMode,
+            adaptationReason: evalResult.adaptationReason,
+          },
         });
 
         if (decisionMode === 'AUTO_EXECUTE') {
@@ -1278,20 +1589,28 @@ function buildCompiledGraph() {
         return {
           adaptiveEvaluatedRound: state.currentRound,
           pendingApprovalProposals: pendingProposals,
-          stages: autoNodes.length > 0 ? [...state.stages, autoNodes] : state.stages,
-          stageCursor: autoNodes.length > 0 ? state.stages.length : state.stageCursor,
+          queuedAutoBranchNodes: autoNodes,
+          tokensUsed: evalResult.tokensUsed,
         };
       }
 
-      // Autonomous auto-execute follow-up stage
+      // Autonomous auto-execute follow-up stages (includes normalizer -> analyst -> auditor)
       if (autoNodes.length > 0) {
-        const nextStages = [...state.stages, autoNodes];
+        const nextRound = state.currentRound + 1;
+        const followStages = buildDynamicFollowUpStages(
+          autoNodes,
+          nextRound,
+          Boolean(overrides?.customTaskExecutor || overrides?.syntheticProposals)
+        );
+        const nextStages = [...state.stages, ...followStages];
         return {
           adaptiveEvaluatedRound: state.currentRound,
-          currentRound: state.currentRound + 1,
+          currentRound: nextRound,
           stages: nextStages,
           stageCursor: state.stages.length,
           pendingApprovalProposals: [],
+          queuedAutoBranchNodes: [],
+          tokensUsed: evalResult.tokensUsed,
         };
       }
 
@@ -1300,6 +1619,8 @@ function buildCompiledGraph() {
         terminatedReason: 'ALL_STAGES_DONE',
         finalStatus: 'COMPLETED' as const,
         pendingApprovalProposals: [],
+        queuedAutoBranchNodes: [],
+        tokensUsed: evalResult.tokensUsed,
       };
     })
     .addNode('await_approval', async (state: InvestigationGraphState) => {
@@ -1312,6 +1633,7 @@ function buildCompiledGraph() {
       }) as { decisions?: Record<string, ApprovalDecision> } | undefined;
 
       const repo = getRepository();
+      const overrides = runTestOverrides.get(state.runId);
       const latestProposals = repo.listBranchProposals(state.investigationId, state.runId);
       const targetIds = new Set(state.pendingApprovalProposals.map((p) => p.id));
 
@@ -1329,27 +1651,37 @@ function buildCompiledGraph() {
         }
       }
 
+      const combinedBranchNodes = [...state.queuedAutoBranchNodes, ...approvedNodes];
+
       repo.updateInvestigationRun(state.runId, { status: 'RUNNING' });
       repo.updateInvestigation(state.investigationId, { status: 'RUNNING' });
       emitRunEvent({
         runId: state.runId,
         investigationId: state.investigationId,
         eventType: 'RUN_RESUMED',
-        payload: { approvedCount: approvedNodes.length },
+        payload: { approvedCount: combinedBranchNodes.length },
       });
 
-      if (approvedNodes.length === 0) {
+      if (combinedBranchNodes.length === 0) {
         return {
           pendingApprovalProposals: [],
+          queuedAutoBranchNodes: [],
           terminatedReason: 'ALL_PROPOSALS_REJECTED',
           finalStatus: 'COMPLETED' as const,
         };
       }
 
-      const nextStages = [...state.stages, approvedNodes];
+      const nextRound = state.currentRound + 1;
+      const followStages = buildDynamicFollowUpStages(
+        combinedBranchNodes,
+        nextRound,
+        Boolean(overrides?.customTaskExecutor || overrides?.syntheticProposals)
+      );
+      const nextStages = [...state.stages, ...followStages];
       return {
         pendingApprovalProposals: [],
-        currentRound: state.currentRound + 1,
+        queuedAutoBranchNodes: [],
+        currentRound: nextRound,
         stages: nextStages,
         stageCursor: state.stages.length,
       };
@@ -1570,6 +1902,7 @@ export async function startLangGraphRun(params: {
         tokensUsed: 0,
         newEvidenceIds: [],
         pendingApprovalProposals: [],
+        queuedAutoBranchNodes: [],
         adaptiveEvaluatedRound: 0,
         terminatedReason: null,
         finalStatus: 'COMPLETED',
@@ -1867,12 +2200,51 @@ export async function resolveBranchProposalDecision(params: {
     const baseNodes: WorkflowNode[] = activeVer ? [...activeVer.nodes] : [...bundle.investigation.workflow_nodes];
     const baseEdges: WorkflowEdge[] = activeVer ? [...activeVer.edges] : [...bundle.investigation.workflow_edges];
 
-    const newNode = proposalToWorkflowNode(updatedProposal, proposal.id.slice(-6));
-    const maxX = baseNodes.reduce((m, n) => Math.max(m, n.position.x), 0);
-    newNode.position = { x: maxX + 310, y: 120 };
+    const suffix = proposal.id.slice(-6);
+    const newNode = proposalToWorkflowNode(updatedProposal, suffix);
+    const existingAcqNodes = baseNodes.filter((n) => n.data.category === 'acquisition');
+    if (existingAcqNodes.length > 0) {
+      const acqX = existingAcqNodes[0].position.x;
+      const maxAcqY = existingAcqNodes.reduce((m, n) => Math.max(m, n.position.y), 0);
+      newNode.position = { x: acqX, y: maxAcqY + 152 };
+    } else {
+      const maxX = baseNodes.reduce((m, n) => Math.max(m, n.position.x), 0);
+      newNode.position = { x: maxX + 310, y: 120 };
+    }
 
     const nextNodes = [...baseNodes, newNode];
     const nextEdges = [...baseEdges];
+
+    const reconNode = baseNodes.find((n) => n.data.nodeType === 'intel_recon');
+    if (
+      reconNode &&
+      isConnectionValid(nextNodes, nextEdges, reconNode.id, newNode.id).valid
+    ) {
+      nextEdges.push({
+        id: `e-prop-in-${suffix}`,
+        source: reconNode.id,
+        target: newNode.id,
+        label: 'Cabang',
+        data: { dataType: 'query' },
+      });
+    }
+
+    const normNode =
+      baseNodes.find((n) => n.data.nodeType === 'proc_normalizer') ??
+      baseNodes.find((n) => n.data.nodeType === 'proc_dedupe') ??
+      baseNodes.find((n) => n.data.nodeType === 'proc_entity_extract');
+    if (
+      normNode &&
+      isConnectionValid(nextNodes, nextEdges, newNode.id, normNode.id).valid
+    ) {
+      nextEdges.push({
+        id: `e-prop-out-${suffix}`,
+        source: newNode.id,
+        target: normNode.id,
+        label: 'Dokumen',
+        data: { dataType: 'documents' },
+      });
+    }
 
     // Validate blueprint before persisting
     const check = validateWorkflowBlueprint({ nodes: nextNodes, edges: nextEdges });
@@ -2144,3 +2516,167 @@ export async function forkRunFromCheckpointOrEvent(params: {
 
   return { forkedRun, copiedTasksCount };
 }
+
+export function buildRunGraphSnapshot(
+  investigationId: string,
+  runId: string
+): {
+  effectiveNodes: WorkflowNode[];
+  effectiveEdges: WorkflowEdge[];
+} {
+  const repo = getRepository();
+  const bundle = repo.getInvestigationBundle(investigationId);
+  if (!bundle) {
+    return { effectiveNodes: [], effectiveEdges: [] };
+  }
+
+  const run = repo.getInvestigationRun(runId);
+  const version = run
+    ? repo.getWorkflowVersion(run.workflow_version_id)
+    : bundle.investigation.active_version_id
+      ? repo.getWorkflowVersion(bundle.investigation.active_version_id)
+      : null;
+
+  const baseNodes: WorkflowNode[] = structuredClone(
+    version?.nodes ?? bundle.investigation.workflow_nodes ?? []
+  );
+  const baseEdges: WorkflowEdge[] = structuredClone(
+    version?.edges ?? bundle.investigation.workflow_edges ?? []
+  );
+
+  const nodeMap = new Map<string, WorkflowNode>(baseNodes.map((n) => [n.id, n]));
+  const edgeKeys = new Set<string>(baseEdges.map((e) => `${e.source}->${e.target}`));
+
+  const addEdgeSafe = (source: string, target: string, label: string) => {
+    const key = `${source}->${target}`;
+    if (edgeKeys.has(key) || !nodeMap.has(source) || !nodeMap.has(target) || source === target) {
+      return;
+    }
+    edgeKeys.add(key);
+    baseEdges.push({
+      id: `e-dyn-${sha256Hash(key).slice(0, 10)}`,
+      source,
+      target,
+      label,
+    });
+  };
+
+  const tasks = repo.listRuntimeTasks(runId);
+  const proposals = repo.listBranchProposals(investigationId, runId);
+
+  const reconNode =
+    baseNodes.find((n) => n.data.nodeType === 'intel_recon') ??
+    baseNodes.find((n) => n.data.category === 'acquisition') ??
+    null;
+  const maxX = baseNodes.reduce((m, n) => Math.max(m, n.position.x), 40);
+  const baseMaxY = baseNodes.reduce((m, n) => Math.max(m, n.position.y), 40);
+
+  let branchOffsetIdx = 0;
+  const dynNormByStage = new Map<number, string>();
+  const dynAnalystByStage = new Map<number, string>();
+
+  // 1. Add nodes for dynamic runtime tasks not already in blueprint version
+  const sortedTasks = [...tasks].sort((a, b) => a.stage_index - b.stage_index);
+  for (const t of sortedTasks) {
+    const nodeId = t.blueprint_node_id || t.id;
+    if (nodeMap.has(nodeId)) {
+      if (nodeId.startsWith('n-dyn-norm-')) dynNormByStage.set(t.stage_index, nodeId);
+      if (nodeId.startsWith('n-dyn-analyst-')) dynAnalystByStage.set(t.stage_index, nodeId);
+      continue;
+    }
+
+    let posX = maxX + 300;
+    let posY = 48 + branchOffsetIdx * 152;
+    if (nodeId.startsWith('n-dyn-norm-')) {
+      posX = maxX + 300;
+      posY = baseMaxY + 180;
+      dynNormByStage.set(t.stage_index, nodeId);
+    } else if (nodeId.startsWith('n-dyn-analyst-')) {
+      posX = maxX + 604;
+      posY = baseMaxY + 180;
+      dynAnalystByStage.set(t.stage_index, nodeId);
+    } else if (nodeId.startsWith('n-dyn-auditor-')) {
+      posX = maxX + 908;
+      posY = baseMaxY + 180;
+    } else {
+      branchOffsetIdx++;
+    }
+
+    const dynNode: WorkflowNode = {
+      id: nodeId,
+      type: 'osintNode',
+      position: { x: posX, y: posY },
+      data: {
+        nodeType: t.node_type,
+        label: t.label,
+        category: t.category,
+        connectorId: t.connector_id ?? undefined,
+        agentRole: t.agent_role ?? undefined,
+        status: t.status,
+        config: (t.params || {}) as Record<string, string | number | boolean>,
+      },
+    };
+    nodeMap.set(nodeId, dynNode);
+    baseNodes.push(dynNode);
+
+    if (t.category === 'acquisition' && reconNode) {
+      addEdgeSafe(reconNode.id, nodeId, 'Cabang Dinamis');
+    }
+  }
+
+  // 2. Wire dynamic acquisition nodes -> nearest subsequent dynamic normalizer -> analyst -> auditor
+  const normStages = Array.from(dynNormByStage.entries()).sort((a, b) => a[0] - b[0]);
+  const analystStages = Array.from(dynAnalystByStage.entries()).sort((a, b) => a[0] - b[0]);
+
+  for (const t of sortedTasks) {
+    const nodeId = t.blueprint_node_id || t.id;
+    if (nodeId.startsWith('n-branch-') && t.category === 'acquisition') {
+      const targetNorm = normStages.find(([st]) => st > t.stage_index)?.[1];
+      if (targetNorm) {
+        addEdgeSafe(nodeId, targetNorm, 'Dokumen');
+      } else {
+        const baseNorm = baseNodes.find((n) => n.data.nodeType === 'proc_normalizer');
+        if (baseNorm) addEdgeSafe(nodeId, baseNorm.id, 'Dokumen');
+      }
+    } else if (nodeId.startsWith('n-dyn-norm-')) {
+      const targetAnalyst = analystStages.find(([st]) => st > t.stage_index)?.[1];
+      if (targetAnalyst) addEdgeSafe(nodeId, targetAnalyst, 'Bukti');
+    } else if (nodeId.startsWith('n-dyn-analyst-')) {
+      const targetAuditor = sortedTasks.find(
+        (cand) =>
+          (cand.blueprint_node_id || '').startsWith('n-dyn-auditor-') &&
+          cand.stage_index > t.stage_index
+      );
+      if (targetAuditor?.blueprint_node_id) {
+        addEdgeSafe(nodeId, targetAuditor.blueprint_node_id, 'Temuan');
+      }
+    }
+  }
+
+  // 3. Render PENDING branch proposals as AWAITING_APPROVAL preview nodes until approved/rejected
+  for (const prop of proposals) {
+    if (prop.status !== 'PENDING') continue;
+    const previewId = `n-branch-${prop.id.slice(-6)}`;
+    if (nodeMap.has(previewId)) continue;
+
+    const previewNode = proposalToWorkflowNode(prop, prop.id.slice(-6));
+    previewNode.position = { x: maxX + 300, y: 48 + branchOffsetIdx * 152 };
+    previewNode.data.status = 'AWAITING_APPROVAL';
+    branchOffsetIdx++;
+
+    nodeMap.set(previewId, previewNode);
+    baseNodes.push(previewNode);
+
+    const anchorNode =
+      [...baseNodes].reverse().find((n) => n.data.nodeType === 'intel_auditor') ?? reconNode;
+    if (anchorNode) {
+      addEdgeSafe(anchorNode.id, previewId, 'Usulan Cabang');
+    }
+  }
+
+  return {
+    effectiveNodes: baseNodes,
+    effectiveEdges: baseEdges,
+  };
+}
+

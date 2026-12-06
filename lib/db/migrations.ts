@@ -357,6 +357,15 @@ const MIGRATIONS: MigrationDef[] = [
       `);
     },
   },
+  {
+    version: 3,
+    name: 'strategic_agent_model_assignment',
+    up(db) {
+      db.prepare(
+        `UPDATE agent_settings SET model = 'openai/gpt-oss-120b' WHERE role IN ('recon', 'auditor') AND model = 'qwen/qwen3.8-27b'`
+      ).run();
+    },
+  },
 ];
 
 export function runSqliteMigrations(db: SqliteDatabaseLike): number[] {

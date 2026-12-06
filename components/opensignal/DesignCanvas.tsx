@@ -25,11 +25,14 @@ import {
   GitCommitHorizontal,
   LayoutGrid,
   MoreHorizontal,
+  Play,
   Plus,
   Redo2,
   Save,
   Search,
   Settings,
+  SlidersHorizontal,
+  Sparkles,
   Trash2,
   Undo2,
   Upload,
@@ -58,7 +61,7 @@ interface DesignCanvasProps {
   bundle: InvestigationBundle;
   onRefreshBundle: () => Promise<void>;
   onNavigateSettings: () => void;
-  onOpenLiveRun?: () => void;
+  onOpenLiveRun?: (runId?: string) => void;
 }
 
 const nodeTypes = { osintNode: OsintCustomNode };
@@ -83,6 +86,15 @@ function DesignCanvasInner({
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(
     bundle.investigation.workflow_nodes[0]?.id ?? null
   );
+  const [manualEditorOpen, setManualEditorOpen] = useState(false);
+  const [editingStrategyOpen, setEditingStrategyOpen] = useState(false);
+  const [editObjective, setEditObjective] = useState(bundle.investigation.objective);
+  const [editConstraintsText, setEditConstraintsText] = useState(
+    (bundle.investigation.scope ?? []).join('; ')
+  );
+  const [replanning, setReplanning] = useState(false);
+  const [startingRun, setStartingRun] = useState(false);
+
   const [libraryQuery, setLibraryQuery] = useState('');
   const [canvasSearch, setCanvasSearch] = useState('');
   const [versionLabel, setVersionLabel] = useState('');
@@ -126,6 +138,34 @@ function DesignCanvasInner({
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
+
+  const syncedVersionKeyRef = useRef(
+    `${bundle.investigation.id}:${bundle.investigation.active_version_id || ''}:${bundle.versions?.length ?? 0}`
+  );
+  useEffect(() => {
+    const nextKey = `${bundle.investigation.id}:${bundle.investigation.active_version_id || ''}:${bundle.versions?.length ?? 0}`;
+    if (nextKey === syncedVersionKeyRef.current) return;
+    syncedVersionKeyRef.current = nextKey;
+    setTitle(bundle.investigation.title);
+    setEditObjective(bundle.investigation.objective);
+    setEditConstraintsText((bundle.investigation.scope ?? []).join('; '));
+    setNodes(bundle.investigation.workflow_nodes as Node<WorkflowNodeData>[]);
+    setEdges(bundle.investigation.workflow_edges as Edge[]);
+    requestAnimationFrame(() => {
+      rfInstanceRef.current?.fitView({ padding: 0.16, maxZoom: 1.02 });
+    });
+  }, [
+    bundle.investigation.id,
+    bundle.investigation.active_version_id,
+    bundle.investigation.title,
+    bundle.investigation.objective,
+    bundle.investigation.scope,
+    bundle.investigation.workflow_nodes,
+    bundle.investigation.workflow_edges,
+    bundle.versions?.length,
+    setEdges,
+    setNodes,
+  ]);
 
   const pushHistory = useCallback(() => {
     historyRef.current = [
@@ -174,6 +214,36 @@ function DesignCanvasInner({
       null,
     [versions, bundle.investigation.active_version_id]
   );
+
+  const aiStrategyMeta = useMemo(() => {
+    const reconNode = nodes.find((n) => n.data.nodeType === 'intel_recon');
+    const latestPlanRun = [...(bundle.agentRuns ?? [])]
+      .reverse()
+      .find((r) => r.agent_role === 'recon' && r.output_json?.strategy_summary);
+    const summaryFromNode =
+      typeof reconNode?.data.config?.strategySummary === 'string'
+        ? reconNode.data.config.strategySummary
+        : '';
+    const summaryFromRun =
+      typeof latestPlanRun?.output_json?.strategy_summary === 'string'
+        ? latestPlanRun.output_json.strategy_summary
+        : '';
+    const intentFromNode =
+      typeof reconNode?.data.config?.understoodIntent === 'string'
+        ? reconNode.data.config.understoodIntent
+        : '';
+    const plannedBy =
+      typeof reconNode?.data.config?.plannedBy === 'string'
+        ? reconNode.data.config.plannedBy
+        : typeof latestPlanRun?.output_json?.planned_by === 'string'
+          ? latestPlanRun.output_json.planned_by
+          : null;
+    return {
+      summary: summaryFromNode || summaryFromRun || null,
+      intent: intentFromNode || null,
+      plannedBy,
+    };
+  }, [bundle.agentRuns, nodes]);
 
   const handleSaveDraft = useCallback(
     async (silent = false) => {
@@ -253,6 +323,108 @@ function DesignCanvasInner({
       });
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const handleAiReplan = async (autoStart = false) => {
+    const trimmedObjective = editObjective.trim() || bundle.investigation.objective;
+    if (trimmedObjective.length < 3) {
+      setStatusNotice({ kind: 'error', text: 'Objektif investigasi minimal 3 karakter.' });
+      return;
+    }
+    const parsedConstraints = editConstraintsText
+      .split(/[;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setReplanning(true);
+    setStatusNotice(null);
+    try {
+      const res = await authFetch(`/api/investigations/${bundle.investigation.id}/plan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          objective: trimmedObjective,
+          constraints: parsedConstraints,
+          autoStart,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Gagal menyusun ulang workflow AI.');
+      }
+      if (data.version?.nodes && data.version?.edges) {
+        pushHistory();
+        setNodes(structuredClone(data.version.nodes) as Node<WorkflowNodeData>[]);
+        setEdges(structuredClone(data.version.edges) as Edge[]);
+        requestAnimationFrame(() => {
+          rfInstanceRef.current?.fitView({ padding: 0.16, maxZoom: 1.02 });
+        });
+      }
+      setEditingStrategyOpen(false);
+      setStatusNotice({
+        kind: 'success',
+        text: `Strategi AI diperbarui ke ${data.version?.label || 'versi baru'}. Anda dapat meninjau atau langsung menjalankannya.`,
+      });
+      await onRefreshBundle();
+      if (autoStart && data.runId && onOpenLiveRun) {
+        onOpenLiveRun(data.runId);
+      }
+    } catch (err) {
+      setStatusNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menyusun ulang strategi AI.',
+      });
+    } finally {
+      setReplanning(false);
+    }
+  };
+
+  const handleSaveAndRunLive = async () => {
+    if (!onOpenLiveRun) return;
+    if (!schemaCheck.valid) {
+      setStatusNotice({
+        kind: 'error',
+        text: `Validasi alur gagal: ${schemaCheck.errors[0]}`,
+      });
+      return;
+    }
+    setStartingRun(true);
+    try {
+      // Publish edited draft as active version if modified, then launch run
+      const verRes = await authFetch(`/api/investigations/${bundle.investigation.id}/versions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: `v${versions.length + 1} (Disetujui Pengguna)`,
+          nodes,
+          edges,
+        }),
+      });
+      const verData = await verRes.json().catch(() => ({}));
+      const versionId = verRes.ok ? verData.version?.id : activeVersion?.id;
+
+      const runRes = await authFetch(`/api/investigations/${bundle.investigation.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          versionId,
+          autonomyMode: 'SEMI_AUTONOMOUS',
+        }),
+      });
+      const runData = await runRes.json().catch(() => ({}));
+      if (!runRes.ok) {
+        throw new Error(runData.error || 'Gagal memulai eksekusi.');
+      }
+      await onRefreshBundle();
+      onOpenLiveRun(runData.runId || runData.run?.id);
+    } catch (err) {
+      setStatusNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Gagal menjalankan workflow.',
+      });
+    } finally {
+      setStartingRun(false);
     }
   };
 
@@ -497,6 +669,7 @@ function DesignCanvasInner({
       }
     };
     reader.readAsText(file);
+    e.target.value = '';
   };
 
   const updateSelectedNodeConfig = (key: string, value: string | number | boolean) => {
@@ -563,9 +736,32 @@ function DesignCanvasInner({
         <div className="flex items-center gap-2 shrink-0 relative">
           <button
             type="button"
+            disabled={replanning}
+            onClick={() => handleAiReplan(false)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-cyan-800/80 bg-cyan-950/30 text-cyan-200 hover:bg-cyan-900/40 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+            <span>{replanning ? 'Menyusun AI...' : 'Susun Ulang AI'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setManualEditorOpen((v) => !v)}
+            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+              manualEditorOpen
+                ? 'border-cyan-700 bg-cyan-950/40 text-cyan-200'
+                : 'border-slate-700 bg-[#141D28] text-slate-300 hover:text-white'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Editor Manual</span>
+          </button>
+
+          <button
+            type="button"
             disabled={saving}
             onClick={() => handleSaveDraft(false)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
           >
             <Save className="w-3.5 h-3.5" />
             <span>{saving ? 'Menyimpan...' : 'Simpan Draf'}</span>
@@ -575,7 +771,7 @@ function DesignCanvasInner({
             type="button"
             disabled={publishing || !schemaCheck.valid}
             onClick={handlePublishVersion}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 text-white hover:bg-cyan-500 disabled:opacity-40 whitespace-nowrap"
+            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap"
           >
             <GitCommitHorizontal className="w-3.5 h-3.5" />
             <span>{publishing ? 'Menerbitkan...' : 'Terbitkan Versi'}</span>
@@ -584,10 +780,12 @@ function DesignCanvasInner({
           {onOpenLiveRun && (
             <button
               type="button"
-              onClick={onOpenLiveRun}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:text-white whitespace-nowrap"
+              disabled={startingRun || !schemaCheck.valid}
+              onClick={handleSaveAndRunLive}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 text-white hover:bg-cyan-500 disabled:opacity-40 whitespace-nowrap"
             >
-              Jalankan →
+              <Play className="w-3.5 h-3.5" />
+              <span>{startingRun ? 'Memulai...' : 'Jalankan'}</span>
             </button>
           )}
 
@@ -602,7 +800,22 @@ function DesignCanvasInner({
           </button>
 
           {moreMenuOpen && (
-            <div className="absolute right-0 top-10 z-40 w-52 bg-[#111924] border border-slate-700/80 rounded-lg shadow-xl p-1.5 text-xs space-y-0.5">
+            <div className="absolute right-0 top-10 z-40 w-56 bg-[#111924] border border-slate-700/80 rounded-lg shadow-xl p-1.5 text-xs space-y-0.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMoreMenuOpen(false);
+                  setManualEditorOpen((v) => !v);
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-slate-200 hover:bg-[#192434] text-left"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-cyan-400" />
+                <span>
+                  {manualEditorOpen
+                    ? 'Sembunyikan Pustaka Simpul'
+                    : 'Editor Manual (Advanced)'}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={loadTemplates}
@@ -707,10 +920,91 @@ function DesignCanvasInner({
         </div>
       )}
 
-      {/* Main 3-Panel Split */}
+      {/* AI Objective, Constraints & Strategy Summary Strip */}
+      <div className="px-4 py-2 border-b border-slate-800/80 bg-[#0B1119] text-xs space-y-2 shrink-0">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-cyan-300">
+                <Sparkles className="w-3 h-3" />
+                <span>
+                  {aiStrategyMeta.plannedBy === 'ai_groq'
+                    ? 'Workflow Disusun AI'
+                    : aiStrategyMeta.plannedBy === 'deterministic_fallback'
+                      ? 'Workflow Strategi Otomatis'
+                      : 'Ringkasan Investigasi'}
+                </span>
+              </span>
+              <span className="text-slate-300 truncate max-w-3xl">
+                {bundle.investigation.objective}
+              </span>
+            </div>
+            {aiStrategyMeta.summary && (
+              <p className="text-[11px] text-slate-400 leading-relaxed os-measure">
+                {aiStrategyMeta.summary}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {(bundle.investigation.scope ?? []).slice(0, 4).map((tag) => (
+              <span
+                key={tag}
+                className="px-2 py-0.5 rounded bg-[#141D28] border border-slate-800 text-[11px] text-slate-300"
+              >
+                {tag}
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={() => setEditingStrategyOpen((v) => !v)}
+              className="px-2 py-0.5 rounded border border-slate-700 text-[11px] text-slate-300 hover:text-white"
+            >
+              {editingStrategyOpen ? 'Tutup Editor Strategi' : 'Ubah Objektif & Batasan'}
+            </button>
+          </div>
+        </div>
+
+        {editingStrategyOpen && (
+          <div className="pt-2 border-t border-slate-800/80 grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+            <div className="md:col-span-6 space-y-1">
+              <label className="block text-[11px] text-slate-400">Objektif Investigasi</label>
+              <input
+                value={editObjective}
+                onChange={(e) => setEditObjective(e.target.value)}
+                className="w-full bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="md:col-span-4 space-y-1">
+              <label className="block text-[11px] text-slate-400">
+                Batasan (pisahkan dengan titik koma ;)
+              </label>
+              <input
+                value={editConstraintsText}
+                onChange={(e) => setEditConstraintsText(e.target.value)}
+                placeholder="Mis. Tanpa sumber berita; Hanya sumber pasif"
+                className="w-full bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <div className="md:col-span-2 flex gap-1.5">
+              <button
+                type="button"
+                disabled={replanning}
+                onClick={() => handleAiReplan(false)}
+                className="w-full px-3 py-1.5 rounded-md bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {replanning ? 'Menyusun...' : 'Terapkan AI'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Main Split (Node Library collapsed unless Advanced Manual Editor is enabled) */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
-        {/* LEFT PANEL: Node & Source Library */}
-        <aside className="w-full h-[30vh] lg:h-auto lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+        {/* LEFT PANEL: Node & Source Library (Advanced Manual Mode) */}
+        {manualEditorOpen && (
+          <aside className="w-full h-[30vh] lg:h-auto lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
           <div className="p-3 border-b border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-200">Pustaka Simpul</div>
             <div className="relative">
@@ -768,6 +1062,7 @@ function DesignCanvasInner({
             })}
           </div>
         </aside>
+        )}
 
         {/* CENTER PANEL: Draft Blueprint Canvas */}
         <div

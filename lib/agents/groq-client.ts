@@ -54,11 +54,17 @@ export async function invokeGroqStructuredAgent<TSchema extends z.ZodTypeAny>(pa
   const client = new Groq({
     apiKey: cred.apiKey,
     baseURL: 'https://api.groq.com',
+    timeout: 30000,
+    maxRetries: 1,
   });
 
   const tokenUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
 
   const model = cred.model;
+
+  const maxCompletionTokens = model.includes('gpt-oss')
+    ? Math.min(6144, Math.max(2048, cred.maxTokensBudget))
+    : Math.min(4096, cred.maxTokensBudget);
 
   const attemptCall = async (messages: Array<{ role: 'system' | 'user'; content: string }>) => {
     // 1. Try Chat Completions with json_object format
@@ -67,7 +73,7 @@ export async function invokeGroqStructuredAgent<TSchema extends z.ZodTypeAny>(pa
         model,
         messages,
         temperature: 0.15,
-        max_tokens: Math.min(4096, cred.maxTokensBudget),
+        max_completion_tokens: maxCompletionTokens,
         response_format: { type: 'json_object' },
       });
 
@@ -92,7 +98,7 @@ export async function invokeGroqStructuredAgent<TSchema extends z.ZodTypeAny>(pa
             model,
             messages,
             temperature: 0.15,
-            max_tokens: Math.min(4096, cred.maxTokensBudget),
+            max_completion_tokens: maxCompletionTokens,
           });
           if (fallback.usage) {
             tokenUsage.prompt_tokens += fallback.usage.prompt_tokens ?? 0;
@@ -124,8 +130,36 @@ export async function invokeGroqStructuredAgent<TSchema extends z.ZodTypeAny>(pa
         });
 
         if (res.ok) {
-          const respData = (await res.json()) as { output_text?: string; output?: string };
-          return respData.output_text || respData.output || '';
+          const respData = (await res.json()) as {
+            output_text?: string;
+            output?:
+              | string
+              | Array<{
+                  type?: string;
+                  text?: string;
+                  content?: Array<{ type?: string; text?: string }>;
+                }>;
+          };
+          if (typeof respData.output_text === 'string' && respData.output_text.trim()) {
+            return respData.output_text;
+          }
+          if (typeof respData.output === 'string' && respData.output.trim()) {
+            return respData.output;
+          }
+          if (Array.isArray(respData.output)) {
+            const parts: string[] = [];
+            for (const block of respData.output) {
+              if (typeof block?.text === 'string') parts.push(block.text);
+              if (Array.isArray(block?.content)) {
+                for (const item of block.content) {
+                  if (typeof item?.text === 'string') parts.push(item.text);
+                }
+              }
+            }
+            const joined = parts.join('\n').trim();
+            if (joined) return joined;
+          }
+          return '';
         }
       } catch {
         // ignore and rethrow original error

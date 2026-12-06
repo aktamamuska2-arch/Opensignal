@@ -1,6 +1,14 @@
 import dns from 'node:dns/promises';
 import { CONNECTOR_MAP } from './registry';
 import {
+  buildGNewsRssUrl,
+  decodeGoogleNewsUrl,
+  extractArticleFromHtml,
+  normalizeGNewsLocale,
+  parseGNewsRssXml,
+} from './gnews';
+import { resolveGroqSearchApiKey, runGroqBrowserSearch } from '@/lib/agents/groq-web-search';
+import {
   isPrivateOrLocalIp,
   sanitizeExternalText,
   sha256Hash,
@@ -558,11 +566,27 @@ export async function testConnectorHealth(
     else if (connector.id === 'gdelt_doc')
       probeUrl =
         'https://api.gdeltproject.org/api/v2/doc/doc?query=sourcelang%3Aenglish&mode=ArtList&maxrecords=1&timespan=1d&format=json';
+    else if (connector.id === 'gnews_search')
+      probeUrl = 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en';
+    else if (connector.id === 'groq_web_search')
+      probeUrl = 'https://api.groq.com/openai/v1/models/openai%2Fgpt-oss-120b';
     else if (connector.id === 'stackexchange_api') probeUrl = 'https://api.stackexchange.com/2.3/info?site=stackoverflow';
 
     const init: RequestInit = {};
     if (connector.id === 'cloudflare_doh') {
       init.headers = { Accept: 'application/dns-json' };
+    } else if (connector.id === 'groq_web_search') {
+      const groqKey = resolveGroqSearchApiKey();
+      if (!groqKey) {
+        return {
+          connectorId,
+          ok: false,
+          status: 'FAILED',
+          latencyMs: 0,
+          message: 'Kunci API Groq belum dikonfigurasi untuk groq_web_search (openai/gpt-oss-120b).',
+        };
+      }
+      init.headers = { Authorization: `Bearer ${groqKey}` };
     } else if (connector.id === 'osv_api') {
       init.method = 'POST';
       init.headers = { 'Content-Type': 'application/json' };
@@ -655,7 +679,22 @@ export async function executeConnector(
   }
 
   const sigPayload = JSON.stringify(input.params);
-  const requestSignature = `${connector.id}:${sha256Hash(sigPayload).slice(0, 12)}`;
+  const rawTargetHint =
+    typeof input.params.url === 'string'
+      ? input.params.url
+      : typeof input.params.feedUrl === 'string'
+        ? input.params.feedUrl
+        : typeof input.params.target === 'string'
+          ? input.params.target
+          : typeof input.params.domain === 'string'
+            ? input.params.domain
+            : typeof input.params.query === 'string'
+              ? input.params.query
+              : '';
+  const cleanTargetHint = rawTargetHint.trim().slice(0, 180);
+  const requestSignature = cleanTargetHint
+    ? `${connector.id}:${sha256Hash(sigPayload).slice(0, 12)}:${cleanTargetHint}`
+    : `${connector.id}:${sha256Hash(sigPayload).slice(0, 12)}`;
 
   if (input.abortSignal?.aborted) {
     return {
@@ -757,7 +796,13 @@ export async function executeConnector(
     dnsLookupFn: input.dnsLookupFn,
     fetchFn: input.fetchFn,
     // Hard ceiling so a slow/unreachable provider never leaves the request hanging.
-    deadline: started + (connector.id === 'gdelt_doc' ? 30_000 : connector.timeoutMs * 2 + 5_000),
+    deadline:
+      started +
+      (connector.id === 'gdelt_doc' || connector.id === 'groq_web_search'
+        ? 34_000
+        : connector.id === 'gnews_search'
+          ? 24_000
+          : connector.timeoutMs * 2 + 5_000),
   };
 
   try {
@@ -965,6 +1010,78 @@ export async function executeConnector(
         );
       }
       summary = `${docs.length} artikel berita publik diambil dari GDELT untuk "${query}".`;
+    } else if (connector.id === 'gnews_search') {
+      const query = String(input.params.query || '').trim();
+      const topic = String(input.params.topic || '').trim();
+      const period = String(input.params.period || '7d').trim();
+      const maxResults = Math.min(15, Math.max(1, Number(input.params.maxResults || 8)));
+      const locale = normalizeGNewsLocale(
+        input.params.language ? String(input.params.language) : undefined,
+        input.params.country ? String(input.params.country) : undefined
+      );
+      const rssUrl = buildGNewsRssUrl({
+        query: query || (!topic ? 'teknologi siber indonesia' : ''),
+        topic,
+        language: locale.language,
+        country: locale.country,
+        period,
+        maxResults,
+      });
+
+      const res = await fetchWithPolicy(connector, rssUrl, {}, 2, policyOpts);
+      if (res.status >= 400) {
+        throw new Error(`Google News RSS merespons HTTP ${res.status}.`);
+      }
+
+      const items = parseGNewsRssXml(res.text, maxResults);
+      // Decode canonical publisher URLs for top articles without exceeding connector deadline
+      const decodeBudget = Math.min(items.length, 6);
+      const decodeHelper = async (targetUrl: string, reqInit?: RequestInit) => {
+        const r = await fetchWithPolicy(connector, targetUrl, reqInit || {}, 0, {
+          ...policyOpts,
+          deadline: Math.min(policyOpts.deadline ?? Date.now() + 10_000, Date.now() + 6_000),
+        });
+        return { status: r.status, text: r.text };
+      };
+
+      const decodedUrls = await Promise.all(
+        items.map((item, idx) =>
+          idx < decodeBudget
+            ? decodeGoogleNewsUrl(item.link, decodeHelper).catch(() => item.link)
+            : Promise.resolve(item.link)
+        )
+      );
+
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const canonicalUrl = decodedUrls[i] || item.link;
+        const publisherInfo = item.publisher ? `Penerbit: ${item.publisher}` : 'Penerbit: Google News';
+        const excerptParts = [
+          item.title,
+          publisherInfo,
+          item.publishedAt ? `Terbit: ${item.publishedAt}` : '',
+          item.description && item.description !== item.title ? item.description : '',
+          canonicalUrl !== item.link ? `URL Asli: ${canonicalUrl}` : '',
+        ].filter(Boolean);
+
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: item.title,
+            url: canonicalUrl,
+            publishedAt: item.publishedAt,
+            excerpt: excerptParts.join(' | '),
+            httpStatus: res.status,
+            language: locale.language,
+          })
+        );
+      }
+
+      const decodedCount = decodedUrls.filter((u, idx) => u !== items[idx]?.link).length;
+      summary = `${docs.length} berita Google News (${locale.country}:${locale.language}) diambil${
+        decodedCount > 0 ? ` (${decodedCount} URL penerbit asli terdekode)` : ''
+      }.`;
     } else if (connector.id === 'rss_feed') {
       const feedUrl = String(
         input.params.feedUrl || 'https://www.cisa.gov/cybersecurity-advisories/all.xml'
@@ -1171,21 +1288,88 @@ export async function executeConnector(
       const targetUrl = String(input.params.url || 'https://example.org').trim();
       const res = await fetchWithPolicy(connector, targetUrl, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Host publik merespons HTTP ${res.status}.`);
-      const titleMatch = res.text.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-      const title = titleMatch ? stripHtmlTags(titleMatch[1]) : targetUrl;
-      const cleanText = stripHtmlTags(res.text).slice(0, 2800);
-      docs.push(
-        makeDoc({
-          investigationId: input.investigationId,
-          connector,
-          title,
-          url: targetUrl,
-          publishedAt: null,
-          excerpt: cleanText,
-          httpStatus: res.status,
-        })
-      );
-      summary = `Ekstraksi dokumen publik selesai dari ${targetUrl}.`;
+      const isHtml = /html/i.test(res.contentType) || /<html|<article|<body/i.test(res.text.slice(0, 600));
+      if (isHtml) {
+        const extracted = extractArticleFromHtml(res.text, targetUrl);
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: extracted.title,
+            url: targetUrl,
+            publishedAt: extracted.publishedAt,
+            excerpt: extracted.text || stripHtmlTags(res.text).slice(0, 2800),
+            httpStatus: res.status,
+          })
+        );
+      } else {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: targetUrl,
+            url: targetUrl,
+            publishedAt: null,
+            excerpt: res.text.slice(0, 2800),
+            httpStatus: res.status,
+          })
+        );
+      }
+      summary = `Ekstraksi artikel/dokumen publik selesai dari ${targetUrl}.`;
+    } else if (connector.id === 'groq_web_search') {
+      const query = String(input.params.query || '').trim();
+      const focus = input.params.focus ? String(input.params.focus).trim() : undefined;
+      const language = input.params.language ? String(input.params.language).trim() : 'id';
+      const result = await runGroqBrowserSearch({
+        query,
+        focus,
+        language,
+        abortSignal: input.abortSignal,
+        fetchFn: input.fetchFn,
+      });
+
+      for (const cit of result.citations) {
+        const snippetPart = cit.snippet ? `Ringkasan sumber: ${cit.snippet}` : '';
+        const excerpt = [
+          `[Tier 2 Discovery: Groq browser_search (${result.model})]`,
+          `Judul: ${cit.title}`,
+          `Domain: ${cit.domain || '-'}`,
+          `URL: ${cit.url}`,
+          snippetPart,
+        ]
+          .filter(Boolean)
+          .join(' | ');
+
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: cit.title || cit.url,
+            url: cit.url,
+            publishedAt: null,
+            excerpt,
+            httpStatus: 200,
+            language: language.slice(0, 5),
+          })
+        );
+      }
+
+      if (result.summary) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: `Sintesis Penemuan Web Tier 2: ${query.slice(0, 120)}`,
+            url: `https://console.groq.com/docs/browser-search?q=${encodeURIComponent(query)}`,
+            publishedAt: null,
+            excerpt: `[Ringkasan Penemuan Groq browser_search — petunjuk awal untuk verifikasi lanjutan] ${result.summary}`,
+            httpStatus: 200,
+            language: language.slice(0, 5),
+          })
+        );
+      }
+
+      summary = `${result.citations.length} tautan penemuan web Tier 2 ditemukan via Groq browser_search (${result.model}).`;
     }
 
     // Reset circuit breaker on success

@@ -16,9 +16,11 @@ import {
   GitBranch,
   History,
   Pause,
+  PenTool,
   Play,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Square,
   XCircle,
 } from 'lucide-react';
@@ -35,6 +37,8 @@ import type {
   InvestigationRunRecord,
   RunGuardrails,
   RuntimeTaskRecord,
+  WorkflowEdge,
+  WorkflowNode,
   WorkflowNodeData,
 } from '@/lib/opensignal/types';
 
@@ -44,6 +48,7 @@ interface LiveInvestigationCanvasProps {
   onSelectRunId: (runId: string | null) => void;
   onRefreshBundle: () => Promise<void>;
   onOpenReplay: (runId: string) => void;
+  onOpenDesign?: () => void;
 }
 
 const nodeTypes = { osintNode: OsintCustomNode };
@@ -61,20 +66,33 @@ function LiveInvestigationCanvasInner({
   onSelectRunId,
   onRefreshBundle,
   onOpenReplay,
+  onOpenDesign,
 }: LiveInvestigationCanvasProps) {
   const { authFetch } = useAuth();
 
   const versions = useMemo(() => bundle.versions ?? [], [bundle.versions]);
   const runs = useMemo(() => bundle.runs ?? [], [bundle.runs]);
 
-  const [selectedVersionId, setSelectedVersionId] = useState<string>(
-    bundle.investigation.active_version_id || versions[0]?.id || ''
-  );
+  const [manualVersionSelection, setManualVersionSelection] = useState<{
+    baseActiveId: string | null;
+    versionId: string;
+  } | null>(null);
+  const selectedVersionId = useMemo(() => {
+    const currentActiveId = bundle.investigation.active_version_id ?? null;
+    if (
+      manualVersionSelection &&
+      manualVersionSelection.baseActiveId === currentActiveId &&
+      versions.some((v) => v.id === manualVersionSelection.versionId)
+    ) {
+      return manualVersionSelection.versionId;
+    }
+    return currentActiveId || versions[0]?.id || '';
+  }, [bundle.investigation.active_version_id, manualVersionSelection, versions]);
   const [autonomyMode, setAutonomyMode] = useState<AutonomyMode>('SEMI_AUTONOMOUS');
   const [guardrails, setGuardrails] = useState<RunGuardrails>({
-    maxRounds: 2,
-    maxConnectorCalls: 12,
-    maxTokensBudget: 16000,
+    maxRounds: 3,
+    maxConnectorCalls: 14,
+    maxTokensBudget: 24000,
     maxParallelTasks: 4,
   });
 
@@ -82,6 +100,11 @@ function LiveInvestigationCanvasInner({
   const [tasks, setTasks] = useState<RuntimeTaskRecord[]>([]);
   const [events, setEvents] = useState<ExecutionEventRecord[]>([]);
   const [proposals, setProposals] = useState<BranchProposalRecord[]>([]);
+  const [runGraphSnapshot, setRunGraphSnapshot] = useState<{
+    runId: string;
+    nodes: WorkflowNode[] | null;
+    edges: WorkflowEdge[] | null;
+  } | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [retryingTaskId, setRetryingTaskId] = useState<string | null>(null);
@@ -113,6 +136,19 @@ function LiveInvestigationCanvasInner({
   }, []);
 
   const effectiveRunId = activeRunId || runs[0]?.id || null;
+  const displayRun =
+    effectiveRunId && activeRun?.id === effectiveRunId
+      ? activeRun
+      : runs.find((r) => r.id === effectiveRunId) ?? null;
+
+  const effectiveNodes =
+    effectiveRunId && runGraphSnapshot?.runId === effectiveRunId
+      ? runGraphSnapshot.nodes
+      : null;
+  const effectiveEdges =
+    effectiveRunId && runGraphSnapshot?.runId === effectiveRunId
+      ? runGraphSnapshot.edges
+      : null;
 
   const fetchRunSnapshot = useCallback(
     async (runId: string) => {
@@ -132,12 +168,27 @@ function LiveInvestigationCanvasInner({
         lastSeqRef.current = maxSeq;
       }
       if (Array.isArray(data.proposals)) setProposals(data.proposals);
+      const nextNodes = Array.isArray(data.effectiveNodes)
+        ? (data.effectiveNodes as WorkflowNode[])
+        : null;
+      const nextEdges = Array.isArray(data.effectiveEdges)
+        ? (data.effectiveEdges as WorkflowEdge[])
+        : null;
+      if (nextNodes || nextEdges) {
+        setRunGraphSnapshot((prev) => ({
+          runId,
+          nodes: nextNodes ?? (prev?.runId === runId ? prev.nodes : null),
+          edges: nextEdges ?? (prev?.runId === runId ? prev.edges : null),
+        }));
+      }
     },
     [authFetch, bundle.investigation.id]
   );
 
   useEffect(() => {
-    if (!effectiveRunId) return;
+    if (!effectiveRunId) {
+      return;
+    }
     let active = true;
     (async () => {
       const res = await authFetch(
@@ -157,6 +208,19 @@ function LiveInvestigationCanvasInner({
         lastSeqRef.current = maxSeq;
       }
       if (Array.isArray(data.proposals)) setProposals(data.proposals);
+      const nextNodes = Array.isArray(data.effectiveNodes)
+        ? (data.effectiveNodes as WorkflowNode[])
+        : null;
+      const nextEdges = Array.isArray(data.effectiveEdges)
+        ? (data.effectiveEdges as WorkflowEdge[])
+        : null;
+      if (nextNodes || nextEdges) {
+        setRunGraphSnapshot((prev) => ({
+          runId: effectiveRunId,
+          nodes: nextNodes ?? (prev?.runId === effectiveRunId ? prev.nodes : null),
+          edges: nextEdges ?? (prev?.runId === effectiveRunId ? prev.edges : null),
+        }));
+      }
     })();
     return () => {
       active = false;
@@ -164,9 +228,9 @@ function LiveInvestigationCanvasInner({
   }, [effectiveRunId, authFetch, bundle.investigation.id]);
 
   const isTerminalRun =
-    activeRun?.status === 'COMPLETED' ||
-    activeRun?.status === 'FAILED' ||
-    activeRun?.status === 'CANCELLED';
+    displayRun?.status === 'COMPLETED' ||
+    displayRun?.status === 'FAILED' ||
+    displayRun?.status === 'CANCELLED';
 
   useEffect(() => {
     if (!effectiveRunId || isTerminalRun) return;
@@ -252,13 +316,13 @@ function LiveInvestigationCanvasInner({
   ]);
 
   const activeVersion = useMemo(() => {
-    const targetId = activeRun?.workflow_version_id || selectedVersionId;
+    const targetId = displayRun?.workflow_version_id || selectedVersionId;
     return (
       versions.find((v) => v.id === targetId) ??
       versions[0] ??
       null
     );
-  }, [activeRun?.workflow_version_id, versions, selectedVersionId]);
+  }, [displayRun?.workflow_version_id, versions, selectedVersionId]);
 
   const taskByNodeId = useMemo(() => {
     const map = new Map<string, RuntimeTaskRecord>();
@@ -271,14 +335,18 @@ function LiveInvestigationCanvasInner({
   }, [tasks]);
 
   const runtimeNodes: Node<WorkflowNodeData>[] = useMemo(() => {
-    const baseNodes = activeVersion?.nodes ?? bundle.investigation.workflow_nodes;
+    const baseNodes =
+      effectiveNodes && effectiveNodes.length > 0
+        ? effectiveNodes
+        : activeVersion?.nodes ?? bundle.investigation.workflow_nodes;
     return baseNodes.map((n) => {
       const task = taskByNodeId.get(n.id);
+      const fallbackStatus = n.data.status === 'AWAITING_APPROVAL' ? 'AWAITING_APPROVAL' : 'IDLE';
       return {
         ...n,
         data: {
           ...n.data,
-          status: task ? task.status : 'IDLE',
+          status: task ? task.status : fallbackStatus,
           lastOutputPreview: task?.output_preview ?? undefined,
           lastError: task?.error_message ?? undefined,
           executionMs: task?.execution_ms ?? undefined,
@@ -287,15 +355,47 @@ function LiveInvestigationCanvasInner({
         },
       } as Node<WorkflowNodeData>;
     });
-  }, [activeVersion, bundle.investigation.workflow_nodes, taskByNodeId]);
+  }, [activeVersion, bundle.investigation.workflow_nodes, effectiveNodes, taskByNodeId]);
 
   const runtimeEdges: Edge[] = useMemo(() => {
-    const baseEdges = activeVersion?.edges ?? bundle.investigation.workflow_edges;
+    const baseEdges =
+      effectiveEdges && effectiveEdges.length > 0
+        ? effectiveEdges
+        : activeVersion?.edges ?? bundle.investigation.workflow_edges;
     return baseEdges.map((e) => ({
       ...e,
-      animated: activeRun?.status === 'RUNNING',
+      animated: displayRun?.status === 'RUNNING',
     })) as Edge[];
-  }, [activeRun?.status, activeVersion, bundle.investigation.workflow_edges]);
+  }, [displayRun?.status, activeVersion, bundle.investigation.workflow_edges, effectiveEdges]);
+
+  const prevNodeCountRef = useRef<number>(0);
+  useEffect(() => {
+    if (runtimeNodes.length > prevNodeCountRef.current && rfInstanceRef.current) {
+      requestAnimationFrame(() => {
+        rfInstanceRef.current?.fitView({ padding: 0.16, maxZoom: 1.02 });
+      });
+    }
+    prevNodeCountRef.current = runtimeNodes.length;
+  }, [runtimeNodes.length]);
+
+  const strategyAdaptations = useMemo(() => {
+    const items: Array<{ mode: string; reason: string; seq: number }> = [];
+    const seen = new Set<string>();
+    for (const ev of events) {
+      if (ev.event_type === 'PROPOSAL_CREATED') {
+        const phase = ev.payload.explorationPhase ? String(ev.payload.explorationPhase) : '';
+        const modeRaw = String(ev.payload.strategyMode || 'EXPAND_LEADS');
+        const mode = phase ? `${phase} · ${modeRaw}` : modeRaw;
+        const reason = String(ev.payload.adaptationReason || '');
+        const key = `${mode}:${reason}`;
+        if (reason && !seen.has(key)) {
+          seen.add(key);
+          items.push({ mode, reason, seq: ev.seq });
+        }
+      }
+    }
+    return items;
+  }, [events]);
 
   const handleStartRun = async () => {
     setStarting(true);
@@ -334,13 +434,24 @@ function LiveInvestigationCanvasInner({
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel') => {
     if (!effectiveRunId) return;
-    await authFetch(`/api/investigations/${bundle.investigation.id}/control`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, runId: effectiveRunId }),
-    });
-    await fetchRunSnapshot(effectiveRunId);
-    await onRefreshBundle();
+    try {
+      const res = await authFetch(`/api/investigations/${bundle.investigation.id}/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, runId: effectiveRunId }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Gagal menjalankan aksi ${action}.`);
+      }
+      await fetchRunSnapshot(effectiveRunId);
+      await onRefreshBundle();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Gagal mengirim kontrol eksekusi.',
+      });
+    }
   };
 
   const handleRetryTask = async (taskId: string) => {
@@ -407,32 +518,39 @@ function LiveInvestigationCanvasInner({
 
   const handleForkRun = async () => {
     if (!effectiveRunId) return;
-    const res = await authFetch(
-      `/api/investigations/${bundle.investigation.id}/runs/${effectiveRunId}/fork`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ autonomyMode, guardrails }),
+    try {
+      const res = await authFetch(
+        `/api/investigations/${bundle.investigation.id}/runs/${effectiveRunId}/fork`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ autonomyMode, guardrails }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setNotice({ kind: 'error', text: data.error || 'Gagal membuat cabang eksekusi.' });
+        return;
       }
-    );
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      setNotice({ kind: 'error', text: data.error || 'Gagal membuat cabang eksekusi.' });
-      return;
+      onSelectRunId(data.forkedRun.id);
+      setNotice({
+        kind: 'success',
+        text: `Cabang eksekusi baru ${data.forkedRun.id} dibuat.`,
+      });
+      await onRefreshBundle();
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Gagal membuat cabang eksekusi.',
+      });
     }
-    onSelectRunId(data.forkedRun.id);
-    setNotice({
-      kind: 'success',
-      text: `Cabang eksekusi baru ${data.forkedRun.id} dibuat.`,
-    });
-    await onRefreshBundle();
   };
 
   const selectedTask = selectedNodeId ? taskByNodeId.get(selectedNodeId) ?? null : null;
   const isRunActive =
-    activeRun?.status === 'RUNNING' ||
-    activeRun?.status === 'PAUSED' ||
-    activeRun?.status === 'AWAITING_APPROVAL';
+    displayRun?.status === 'RUNNING' ||
+    displayRun?.status === 'PAUSED' ||
+    displayRun?.status === 'AWAITING_APPROVAL';
 
   return (
     <div className="flex flex-col h-full bg-[#090D12]">
@@ -442,7 +560,12 @@ function LiveInvestigationCanvasInner({
           <select
             aria-label="Pilih Versi Blueprint"
             value={selectedVersionId}
-            onChange={(e) => setSelectedVersionId(e.target.value)}
+            onChange={(e) =>
+              setManualVersionSelection({
+                baseActiveId: bundle.investigation.active_version_id ?? null,
+                versionId: e.target.value,
+              })
+            }
             className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100"
           >
             {versions.map((v) => (
@@ -521,11 +644,11 @@ function LiveInvestigationCanvasInner({
             <>
               <button
                 type="button"
-                onClick={() => handleControl(activeRun?.status === 'PAUSED' ? 'resume' : 'pause')}
+                onClick={() => handleControl(displayRun?.status === 'PAUSED' ? 'resume' : 'pause')}
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-amber-700/70 bg-amber-950/40 text-amber-300"
               >
                 <Pause className="w-3.5 h-3.5" />
-                <span>{activeRun?.status === 'PAUSED' ? 'Lanjutkan' : 'Jeda'}</span>
+                <span>{displayRun?.status === 'PAUSED' ? 'Lanjutkan' : 'Jeda'}</span>
               </button>
               <button
                 type="button"
@@ -558,6 +681,17 @@ function LiveInvestigationCanvasInner({
               </button>
             </>
           )}
+
+          {onOpenDesign && (
+            <button
+              type="button"
+              onClick={onOpenDesign}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] text-slate-200 hover:bg-slate-800"
+            >
+              <PenTool className="w-3.5 h-3.5 text-slate-400" />
+              <span>Edit Desain</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -587,11 +721,11 @@ function LiveInvestigationCanvasInner({
         >
           <div className="absolute top-3 left-3 z-10 flex items-center gap-3 bg-[#111822]/95 border border-slate-800 rounded-md px-3 py-1.5 text-xs">
             <span className="text-slate-400">Eksekusi aktif</span>
-            {activeRun && <ExecutionStateIndicator state={activeRun.status} />}
-            {activeRun && (
+            {displayRun && <ExecutionStateIndicator state={displayRun.status} />}
+            {displayRun && (
               <span className="text-slate-400 tabular-nums">
-                Putaran {activeRun.current_round}/{activeRun.guardrails.maxRounds} ·{' '}
-                {activeRun.connector_calls_used}/{activeRun.guardrails.maxConnectorCalls} panggilan
+                Putaran {displayRun.current_round}/{displayRun.guardrails.maxRounds} ·{' '}
+                {displayRun.connector_calls_used}/{displayRun.guardrails.maxConnectorCalls} panggilan
               </span>
             )}
           </div>
@@ -635,9 +769,37 @@ function LiveInvestigationCanvasInner({
           </ReactFlow>
         </div>
 
-        {/* Right Panel: Proposals, Task Retry, and Live Event Stream */}
+        {/* Right Panel: AI Adaptation, Proposals, Task Retry, and Live Event Stream */}
         <aside className="w-full lg:w-88 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0 h-[45vh] lg:h-auto">
           <div className="flex-1 overflow-y-auto p-4 space-y-5">
+            {/* AI Strategy & Adaptation Feed */}
+            <section className="space-y-2 pb-3 border-b border-slate-800">
+              <h2 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Adaptasi Strategi AI</span>
+              </h2>
+              <div className="text-[11px] text-slate-400 leading-relaxed">
+                {bundle.investigation.objective}
+              </div>
+              {strategyAdaptations.length === 0 ? (
+                <div className="text-[11px] text-slate-500">
+                  Agen mengevaluasi kecukupan data, kontradiksi, dan petunjuk baru di setiap putaran.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {strategyAdaptations.map((ad) => (
+                    <div
+                      key={`${ad.seq}-${ad.mode}`}
+                      className="p-2 rounded-md bg-[#111924] border border-slate-800 text-[11px] space-y-0.5"
+                    >
+                      <div className="font-mono text-cyan-300">{ad.mode}</div>
+                      <div className="text-slate-300 leading-relaxed">{ad.reason}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
             {/* Branch Proposals & Approval */}
             <section className="space-y-2.5">
               <h2 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">

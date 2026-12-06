@@ -2,7 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { assertInvestigationAccess, requireAuth } from '@/lib/auth/session';
 import { getRepository } from '@/lib/db/sqlite';
 import { subscribeRunEvents } from '@/lib/orchestration/event-bus';
-import { reconstructTasksAtEventSeq } from '@/lib/orchestration/langgraph-runtime';
+import {
+  buildRunGraphSnapshot,
+  reconstructTasksAtEventSeq,
+} from '@/lib/orchestration/langgraph-runtime';
 
 export async function GET(
   req: NextRequest,
@@ -42,6 +45,7 @@ export async function GET(
       : allEvents.length > 0
         ? allEvents[allEvents.length - 1].seq
         : 0;
+    const graphSnapshot = buildRunGraphSnapshot(id, runId);
 
     return NextResponse.json({
       run,
@@ -50,6 +54,8 @@ export async function GET(
       proposals: repo.listBranchProposals(id, runId),
       approvals: repo.listApprovals(runId),
       reconstructed: reconstructTasksAtEventSeq(allEvents, targetSeq),
+      effectiveNodes: graphSnapshot.effectiveNodes,
+      effectiveEdges: graphSnapshot.effectiveEdges,
     });
   }
 

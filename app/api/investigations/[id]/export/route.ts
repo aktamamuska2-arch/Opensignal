@@ -41,6 +41,7 @@ export async function GET(
     relationships: bundle!.relationships,
     claims: bundle!.claims,
     agentRuns: bundle!.agentRuns,
+    connectorRuns: bundle!.connectorRuns,
   });
 
   if (format === 'markdown') {

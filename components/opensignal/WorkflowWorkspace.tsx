@@ -11,17 +11,23 @@ export type WorkspaceSubTab = 'design' | 'live' | 'replay';
 
 interface WorkflowWorkspaceProps {
   bundle: InvestigationBundle;
+  initialSubTab?: WorkspaceSubTab;
+  initialRunId?: string | null;
   onRefreshBundle: () => Promise<void>;
   onNavigateSettings: () => void;
 }
 
 export function WorkflowWorkspace({
   bundle,
+  initialSubTab = 'design',
+  initialRunId = null,
   onRefreshBundle,
   onNavigateSettings,
 }: WorkflowWorkspaceProps) {
-  const [subTab, setSubTab] = useState<WorkspaceSubTab>('design');
-  const [activeRunId, setActiveRunId] = useState<string | null>((bundle.runs ?? [])[0]?.id ?? null);
+  const [subTab, setSubTab] = useState<WorkspaceSubTab>(initialSubTab);
+  const [activeRunId, setActiveRunId] = useState<string | null>(
+    initialRunId ?? (bundle.runs ?? [])[0]?.id ?? null
+  );
 
   return (
     <div className="h-full flex flex-col bg-[#090D12] overflow-hidden">
@@ -87,7 +93,10 @@ export function WorkflowWorkspace({
             bundle={bundle}
             onRefreshBundle={onRefreshBundle}
             onNavigateSettings={onNavigateSettings}
-            onOpenLiveRun={() => setSubTab('live')}
+            onOpenLiveRun={(runId) => {
+              if (runId) setActiveRunId(runId);
+              setSubTab('live');
+            }}
           />
         )}
 
@@ -97,6 +106,7 @@ export function WorkflowWorkspace({
             activeRunId={activeRunId}
             onSelectRunId={setActiveRunId}
             onRefreshBundle={onRefreshBundle}
+            onOpenDesign={() => setSubTab('design')}
             onOpenReplay={(runId) => {
               setActiveRunId(runId);
               setSubTab('replay');

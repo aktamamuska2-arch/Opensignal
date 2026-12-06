@@ -162,15 +162,15 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
     }
 
     const defaultModels: Record<AgentRole, string> = {
-      recon: process.env.GROQ_RECON_MODEL || 'qwen/qwen3.8-27b',
+      recon: process.env.GROQ_RECON_MODEL || 'openai/gpt-oss-120b',
       analyst: process.env.GROQ_ANALYST_MODEL || 'qwen/qwen3.8-27b',
-      auditor: process.env.GROQ_AUDITOR_MODEL || 'qwen/qwen3.8-27b',
+      auditor: process.env.GROQ_AUDITOR_MODEL || 'openai/gpt-oss-120b',
     };
 
     try {
       this.db
         .prepare(
-          "UPDATE agent_settings SET model = 'qwen/qwen3.8-27b' WHERE model LIKE '%llama%' OR model LIKE '%gpt-oss%'"
+          "UPDATE agent_settings SET model = CASE WHEN role IN ('recon', 'auditor') THEN 'openai/gpt-oss-120b' ELSE 'qwen/qwen3.8-27b' END WHERE model LIKE '%llama%'"
         )
         .run();
     } catch {
@@ -861,7 +861,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       return {
         role,
         runtimeApiKey: null,
-        model: 'qwen/qwen3.8-27b',
+        model: role === 'analyst' ? 'qwen/qwen3.8-27b' : 'openai/gpt-oss-120b',
         maxTokensBudget: 4096,
         lastTestedAt: null,
         lastTestOk: null,

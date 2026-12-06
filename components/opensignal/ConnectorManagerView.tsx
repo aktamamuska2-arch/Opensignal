@@ -32,12 +32,9 @@ export function ConnectorManagerView({
 
   // Tick while a request is in flight so slow providers (GDELT: 10–20s) never look frozen.
   useEffect(() => {
-    if (!busy) {
-      setBusyElapsedMs(0);
-      return;
-    }
+    if (!busy) return;
     const startedAt = Date.now();
-    const timer = setInterval(() => setBusyElapsedMs(Date.now() - startedAt), 1000);
+    const timer = setInterval(() => setBusyElapsedMs(Math.floor((Date.now() - startedAt) / 1000)), 1000);
     return () => clearInterval(timer);
   }, [busy]);
 
@@ -57,6 +54,7 @@ export function ConnectorManagerView({
 
   const handleTest = async (connectorId: string) => {
     setBusy({ id: connectorId, kind: 'test' });
+    setBusyElapsedMs(0);
     setFeedback(null);
     try {
       const res = await authFetch('/api/connectors', {
@@ -94,27 +92,33 @@ export function ConnectorManagerView({
       });
     } finally {
       setBusy(null);
+      setBusyElapsedMs(0);
     }
   };
 
   const handleQuickExecute = async (connector: ConnectorDefinition) => {
     setBusy({ id: connector.id, kind: 'execute' });
+    setBusyElapsedMs(0);
     setFeedback(null);
     try {
       const params: Record<string, unknown> =
         connector.id === 'gdelt_doc'
           ? { query: quickExecTarget.trim() || 'cyber infrastructure', maxRecords: 5, timespan: '7d' }
-          : connector.id === 'osv_api'
-            ? { packageName: quickExecTarget, ecosystem: 'npm' }
-            : connector.id === 'pypi_json' || connector.id === 'npm_registry'
-              ? { packageName: quickExecTarget }
-              : connector.id === 'public_url_fetch'
-                ? {
-                    url: quickExecTarget.startsWith('http')
-                      ? quickExecTarget
-                      : `https://${quickExecTarget}`,
-                  }
-                : { target: quickExecTarget, domain: quickExecTarget, url: quickExecTarget };
+          : connector.id === 'gnews_search'
+            ? { query: quickExecTarget.trim() || 'keamanan siber', language: 'id', country: 'ID', period: '7d', maxResults: 5 }
+            : connector.id === 'groq_web_search'
+              ? { query: quickExecTarget.trim() || 'cyber infrastructure', language: 'id' }
+              : connector.id === 'osv_api'
+                ? { packageName: quickExecTarget, ecosystem: 'npm' }
+                : connector.id === 'pypi_json' || connector.id === 'npm_registry'
+                  ? { packageName: quickExecTarget }
+                  : connector.id === 'public_url_fetch'
+                    ? {
+                        url: quickExecTarget.startsWith('http')
+                          ? quickExecTarget
+                          : `https://${quickExecTarget}`,
+                      }
+                    : { target: quickExecTarget, domain: quickExecTarget, url: quickExecTarget };
 
       const res = await authFetch('/api/connectors', {
         method: 'POST',
@@ -157,6 +161,7 @@ export function ConnectorManagerView({
       });
     } finally {
       setBusy(null);
+      setBusyElapsedMs(0);
     }
   };
 

@@ -129,6 +129,13 @@
     background: #ffffff !important;
     color: #0f172a !important;
   }
+  .os-highlight,
+  mark {
+    background: #fde047 !important;
+    color: #090d12 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
   .no-print {
     display: none !important;
   }

@@ -34,15 +34,26 @@ interface AuthContextValue extends AuthState {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
-export function AuthProvider({ children }: { children: React.ReactNode }) {
+export interface InitialAuthStatus {
+  mode: AuthMode;
+  setupRequired: boolean;
+}
+
+export function AuthProvider({
+  children,
+  initialAuthStatus,
+}: {
+  children: React.ReactNode;
+  initialAuthStatus?: InitialAuthStatus;
+}) {
   const [state, setState] = useState<AuthState>({
     token: null,
     actorId: null,
     role: null,
-    mode: 'needs_setup',
-    setupRequired: true,
+    mode: initialAuthStatus?.mode ?? 'needs_setup',
+    setupRequired: initialAuthStatus?.setupRequired ?? true,
     authenticated: false,
-    checking: true,
+    checking: !initialAuthStatus,
   });
 
   // Ref keeps latest token accessible inside async callbacks without stale closures
@@ -78,13 +89,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
     (async () => {
       try {
         const headers = new Headers();
         if (tokenRef.current) {
           headers.set('Authorization', `Bearer ${tokenRef.current}`);
         }
-        const res = await fetch('/api/auth/status', { headers });
+        const res = await fetch('/api/auth/status', {
+          headers,
+          cache: 'no-store',
+          signal: controller.signal,
+        });
         if (!active) return;
         if (!res.ok) {
           setState((prev) => ({ ...prev, checking: false }));
@@ -102,10 +119,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }));
       } catch {
         if (active) setState((prev) => ({ ...prev, checking: false }));
+      } finally {
+        clearTimeout(timeoutId);
       }
     })();
     return () => {
       active = false;
+      clearTimeout(timeoutId);
+      controller.abort();
     };
   }, []);
 

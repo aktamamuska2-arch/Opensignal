@@ -13,6 +13,17 @@ export const NODE_LIBRARY: NodeLibraryItem[] = [
     defaultConfig: { query: 'cyber infrastructure', maxRecords: 10, timespan: '7d' },
   },
   {
+    type: 'acq_gnews',
+    label: 'Google News (GNews RSS)',
+    category: 'acquisition',
+    description:
+      'Pencarian berita terkini multi-bahasa via Google News RSS & dekode tautan penerbit asli (pola ranahaani/GNews).',
+    connectorId: 'gnews_search',
+    inputPorts: [{ id: 'query_in', label: 'Kueri / Topik', dataType: 'query' }],
+    outputPorts: [{ id: 'docs_out', label: 'Artikel Berita', dataType: 'documents' }],
+    defaultConfig: { query: 'keamanan siber', language: 'id', country: 'ID', period: '7d', maxResults: 8 },
+  },
+  {
     type: 'acq_rss',
     label: 'Umpan RSS / Atom',
     category: 'acquisition',
@@ -111,6 +122,17 @@ export const NODE_LIBRARY: NodeLibraryItem[] = [
     inputPorts: [{ id: 'query_in', label: 'URL Publik', dataType: 'query' }],
     outputPorts: [{ id: 'docs_out', label: 'Dokumen Web', dataType: 'documents' }],
     defaultConfig: { url: 'https://example.org' },
+  },
+  {
+    type: 'acq_groq_search',
+    label: 'Groq Web Search (Tier 2)',
+    category: 'acquisition',
+    description:
+      'Penemuan web Tier 2 menggunakan built-in browser_search milik Groq openai/gpt-oss-120b saat sumber awal minim.',
+    connectorId: 'groq_web_search',
+    inputPorts: [{ id: 'query_in', label: 'Kueri Penemuan', dataType: 'query' }],
+    outputPorts: [{ id: 'docs_out', label: 'Tautan & Konteks', dataType: 'documents' }],
+    defaultConfig: { query: 'cybersecurity incident', language: 'id', focus: '' },
   },
 
   // B. Processing

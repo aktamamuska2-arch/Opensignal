@@ -48,8 +48,9 @@ export function AgentControlCenterView({
   const { agentRuns } = bundle;
 
   const latestRunByRole = useMemo(() => {
+    const sorted = [...agentRuns].sort((a, b) => b.start_time.localeCompare(a.start_time));
     const map: Partial<Record<AgentRole, (typeof agentRuns)[0]>> = {};
-    for (const run of agentRuns) {
+    for (const run of sorted) {
       if (!map[run.agent_role]) map[run.agent_role] = run;
     }
     return map;
@@ -127,16 +128,24 @@ export function AgentControlCenterView({
   };
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel') => {
-    await authFetch(`/api/investigations/${bundle.investigation.id}/control`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
-    });
-    if (action === 'pause') setPaused(true);
-    if (action === 'resume') setPaused(false);
-    if (action === 'cancel') {
-      setRunning(false);
-      setPaused(false);
+    try {
+      const res = await authFetch(`/api/investigations/${bundle.investigation.id}/control`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || `Aksi ${action} gagal (${res.status}).`);
+      }
+      if (action === 'pause') setPaused(true);
+      if (action === 'resume') setPaused(false);
+      if (action === 'cancel') {
+        setRunning(false);
+        setPaused(false);
+      }
+    } catch (err) {
+      setLiveStatusMsg(err instanceof Error ? err.message : 'Gagal mengirim kontrol eksekusi.');
     }
   };
 
@@ -149,7 +158,7 @@ export function AgentControlCenterView({
             Orkestrator 7 fase terikat batas putaran yang memisahkan perencanaan, analisis bukti, dan audit independen.
             {uniqueModelsCount === 1 && agents[0]
               ? ` Saat ini ketiga agen memakai model ${agents[0].model} (dapat dibedakan di Pengaturan).`
-              : ''}
+              : ` Strategi multi-model aktif (${agents.map((a) => `${a.role}: ${a.model}`).join(' · ')}).`}
           </p>
         </div>
 

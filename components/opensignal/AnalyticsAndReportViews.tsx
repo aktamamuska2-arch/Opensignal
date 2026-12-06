@@ -14,10 +14,21 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download, GitMerge, MessageSquareQuote, Printer } from 'lucide-react';
+import {
+  AlertTriangle,
+  Download,
+  ExternalLink,
+  GitMerge,
+  MessageSquareQuote,
+  Printer,
+  ShieldCheck,
+} from 'lucide-react';
 import { useAuth } from './AuthContext';
-import { EpistemicLabelText, VerificationStatusText } from './StatusBadge';
-import { buildStructuredReport } from '@/lib/opensignal/report-builder';
+import { EpistemicLabelText, ExecutionStateIndicator, VerificationStatusText } from './StatusBadge';
+import {
+  buildStructuredReport,
+  parseHighlightSegments,
+} from '@/lib/opensignal/report-builder';
 import {
   EPISTEMIC_STATUS_LABELS,
   formatRelationshipLabel,
@@ -43,8 +54,10 @@ const TONE_LABELS_ID: Record<string, string> = {
 
 export function AnalyticsView({
   analytics,
+  bundle,
 }: {
   analytics: DeterministicAnalyticsSummary;
+  bundle?: InvestigationBundle;
 }) {
   const mediaToneData = useMemo(
     () => [
@@ -56,15 +69,31 @@ export function AnalyticsView({
     [analytics]
   );
 
+  const transparency = useMemo(() => {
+    if (!bundle) return null;
+    return buildStructuredReport({
+      investigation: bundle.investigation,
+      documents: bundle.documents,
+      evidence: bundle.evidence,
+      entities: bundle.entities,
+      relationships: bundle.relationships,
+      claims: bundle.claims,
+      agentRuns: bundle.agentRuns,
+      connectorRuns: bundle.connectorRuns,
+    });
+  }, [bundle]);
+
   const hasEnoughTrendPoints = analytics.trendSeries.length >= 3;
 
   return (
     <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-5 md:space-y-6 h-full overflow-y-auto">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl font-bold text-slate-100">Analitik Deterministik</h1>
+          <h1 className="text-xl font-bold text-slate-100">
+            Analitik &amp; Transparansi Bukti
+          </h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Metrik dihitung langsung dari dokumen dan bukti tersimpan — memisahkan nada pemberitaan, opini, dan generalisasi sampel.
+            Metrik kuantitatif deterministik, matriks verifikasi klaim beserta ID bukti, keandalan sumber, dan audit kontradiksi.
           </p>
         </div>
 
@@ -348,25 +377,210 @@ export function AnalyticsView({
 
         <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
           <h2 className="text-sm font-semibold text-slate-100">
-            Konsentrasi &amp; Duplikasi Sumber
+            Konsentrasi, Keandalan &amp; Duplikasi Sumber
           </h2>
           {analytics.sourceMetrics.length === 0 ? (
             <div className="text-xs text-slate-500">Belum ada data sumber.</div>
           ) : (
             <div className="divide-y divide-slate-800/70 text-xs">
               {analytics.sourceMetrics.map((src) => (
-                <div key={src.sourceName} className="py-2 flex items-center justify-between gap-2">
-                  <span className="text-slate-200 truncate">{src.sourceName}</span>
-                  <span className="font-mono tabular-nums text-slate-400 shrink-0">
-                    {src.documentCount} dok ({src.sharePercent}%) · {src.duplicateCount} duplikat
-                  </span>
+                <div key={src.sourceName} className="py-2 space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-200 font-medium truncate">{src.sourceName}</span>
+                    <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                      {src.documentCount} dok ({src.sharePercent}%) · {src.duplicateCount} duplikat
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    {src.sharePercent > 65
+                      ? 'Konsentrasi sumber tinggi — berisiko bias pemilihan sumber tunggal.'
+                      : 'Kontribusi sumber seimbang dalam cakupan investigasi.'}
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </div>
       </div>
+
+      {/* Relocated Evidence Transparency & Epistemic Audit Section */}
+      {transparency && bundle && (
+        <div className="space-y-5 pt-2 border-t border-slate-800/80">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-cyan-400" />
+              <h2 className="text-base font-bold text-slate-100">
+                Transparansi Bukti &amp; Audit Epistemik
+              </h2>
+            </div>
+            <span className="text-xs text-slate-400 tabular-nums">
+              {bundle.evidence.length} kutipan bukti · {transparency.keyFindings.length} klaim teraudit ·{' '}
+              {transparency.entityNetworkSummary.length} relasi graf
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Claim Verification Matrix with Evidence IDs */}
+            <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Matriks Verifikasi Klaim &amp; Referensi Bukti
+              </h3>
+              {transparency.keyFindings.length === 0 ? (
+                <div className="text-xs text-slate-500">Belum ada klaim yang diekstrak.</div>
+              ) : (
+                <div className="divide-y divide-slate-800/70 max-h-80 overflow-y-auto pr-1">
+                  {transparency.keyFindings.map((f) => (
+                    <div key={f.id} className="py-2.5 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <EpistemicLabelText label={f.epistemicLabel} />
+                        <VerificationStatusText status={f.verificationStatus} />
+                        <span className="text-xs font-mono tabular-nums text-slate-400">
+                          {Math.round(f.confidence * 100)}%
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-200 leading-relaxed">{f.statement}</p>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        Bukti: {f.evidenceIds.join(', ') || 'tidak ada bukti tertaut'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Contradictions, Auditor Notes & Limitations */}
+            <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Bukti Kontradiktif, Catatan Audit &amp; Batasan Metodologis
+              </h3>
+              {transparency.contradictoryOrDisputed.length === 0 ? (
+                <div className="text-xs text-emerald-300/90">
+                  Tidak ada kontradiksi kritis atau sengketa audit terbuka saat ini.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-800/70 max-h-56 overflow-y-auto pr-1">
+                  {transparency.contradictoryOrDisputed.map((c) => (
+                    <div key={c.claimId} className="py-2.5 space-y-1 text-xs">
+                      <VerificationStatusText status={c.verificationStatus} />
+                      <div className="text-slate-100 leading-relaxed">{c.assertion}</div>
+                      <div className="text-slate-400">{c.auditorNotes}</div>
+                      <div className="text-[11px] font-mono text-slate-500">
+                        Bukti: {c.evidenceIds.join(', ') || '-'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="border-t border-slate-800 pt-3 space-y-1.5">
+                <div className="text-xs font-medium text-slate-300">Keterbatasan Metodologis</div>
+                <ul className="list-disc pl-4 text-[11px] text-slate-400 space-y-1 leading-relaxed">
+                  {transparency.uncertaintiesAndLimitations.map((u, idx) => (
+                    <li key={idx}>{u}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Entity Relationship Provenance & Acquisition Timeline */}
+            <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Relasi Entitas &amp; Linimasa Akuisisi
+              </h3>
+              {transparency.entityNetworkSummary.length > 0 && (
+                <div className="divide-y divide-slate-800/70 border-b border-slate-800 pb-2 text-xs max-h-44 overflow-y-auto">
+                  {transparency.entityNetworkSummary.slice(0, 12).map((r, i) => (
+                    <div key={i} className="py-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-slate-200">
+                        <span className="font-medium">{r.source}</span>{' '}
+                        <span className="text-slate-400">
+                          {formatRelationshipLabel(r.relationship)}
+                        </span>{' '}
+                        <span className="font-medium">{r.target}</span>
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        {EPISTEMIC_STATUS_LABELS[r.status as keyof typeof EPISTEMIC_STATUS_LABELS] ||
+                          r.status}{' '}
+                        · {r.evidenceIds.join(', ') || '-'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="divide-y divide-slate-800/70 text-xs max-h-48 overflow-y-auto">
+                {transparency.timeline.length === 0 ? (
+                  <div className="text-slate-500">Belum ada linimasa dokumen.</div>
+                ) : (
+                  transparency.timeline.slice(0, 14).map((t, i) => (
+                    <div key={i} className="py-1.5 flex items-start justify-between gap-3">
+                      <span className="text-slate-300">{t.description}</span>
+                      <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                        {formatTimestamp(t.timestamp)}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            {/* Connector Execution & Failure Telemetry */}
+            <div className="bg-[#101721] border border-slate-800 rounded-xl p-5 space-y-3">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Riwayat Eksekusi &amp; Kendala Konektor
+              </h3>
+              {bundle.connectorRuns.length === 0 ? (
+                <div className="text-xs text-slate-500">
+                  Belum ada catatan eksekusi konektor pada investigasi ini.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-800/70 text-xs max-h-72 overflow-y-auto">
+                  {bundle.connectorRuns.slice(0, 20).map((cr) => (
+                    <div key={cr.id} className="py-2 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-slate-200">{cr.connector_id}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] text-slate-400 tabular-nums">
+                            {cr.collection_count} dok · {cr.execution_time_ms} ms
+                          </span>
+                          <ExecutionStateIndicator state={cr.execution_status} compact />
+                        </div>
+                      </div>
+                      {cr.error_details && (
+                        <div className="text-[11px] text-amber-300 break-words">
+                          {cr.error_details}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+function HighlightedNarrativeParagraph({ text }: { text: string }) {
+  const segments = parseHighlightSegments(text);
+  return (
+    <p className="text-[15px] text-slate-200 leading-[1.8] tracking-[0.005em] text-pretty">
+      {segments.map((seg, idx) =>
+        seg.highlighted ? (
+          <mark
+            key={idx}
+            className="os-highlight bg-yellow-300/90 text-slate-950 px-1 py-0.5 rounded-sm font-medium"
+          >
+            {seg.text}
+          </mark>
+        ) : (
+          <React.Fragment key={idx}>{seg.text}</React.Fragment>
+        )
+      )}
+    </p>
   );
 }
 
@@ -385,6 +599,7 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
         relationships: bundle.relationships,
         claims: bundle.claims,
         agentRuns: bundle.agentRuns,
+        connectorRuns: bundle.connectorRuns,
       }),
     [bundle]
   );
@@ -405,18 +620,14 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
     }
   };
 
-  const supportingClaimsCount = report.keyFindings.filter(
-    (f) => f.evidenceIds.length > 0
-  ).length;
-
   return (
     <div className="p-4 md:p-6 h-full overflow-y-auto">
       <div className="max-w-[72ch] mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 no-print">
           <div>
-            <h1 className="text-xl font-bold text-slate-100">Laporan Intelijen Terstruktur</h1>
+            <h1 className="text-xl font-bold text-slate-100">Laporan Intelijen Evaluatif</h1>
             <p className="text-xs text-slate-400 mt-0.5">
-              Setiap temuan disertai status epistemik eksplisit dan referensi bukti asal.
+              Sintesis analitis mendalam berfokus pada temuan paling krusial — matriks bukti mentah tersedia di halaman Analitik.
             </p>
           </div>
 
@@ -456,8 +667,8 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
           </div>
         )}
 
-        <article className="bg-[#101721] border border-slate-800 rounded-xl p-6 md:p-8 space-y-7">
-          <div className="border-b border-slate-800 pb-5 space-y-1.5">
+        <article className="bg-[#101721] border border-slate-800 rounded-xl p-6 md:p-9 space-y-7">
+          <header className="border-b border-slate-800 pb-5 space-y-2">
             <div className="text-xs text-slate-400 tabular-nums">
               {report.isDemoData ? 'Data Contoh (Demo)' : 'Hasil Akuisisi Aktif'} ·{' '}
               {formatTimestamp(report.generatedAt)}
@@ -465,202 +676,82 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
             <h2 className="text-2xl font-bold text-slate-100 leading-tight">
               {bundle.investigation.title}
             </h2>
+            <p className="text-xs text-slate-400 leading-relaxed pt-1">
+              Objektif: {report.objective}
+            </p>
+          </header>
+
+          <div className="space-y-6">
+            {report.analyticalParagraphs.map((section, idx) => (
+              <section key={idx} className="space-y-2">
+                <h3 className="text-sm font-semibold text-cyan-300/90 tracking-wide">
+                  {section.heading}
+                </h3>
+                <HighlightedNarrativeParagraph text={section.paragraph} />
+              </section>
+            ))}
           </div>
 
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">1. Objektif</h3>
-            <p className="text-sm text-slate-300 leading-relaxed">{report.objective}</p>
-          </section>
+          {report.manualAccessRequests.length > 0 && (
+            <section className="border-t border-amber-800/60 pt-6 space-y-4">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-sm font-semibold text-amber-300">
+                    Permohonan Akses &amp; Telaah Manual Pengguna
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                    Sumber berikut tidak memungkinkan diakses secara otomatis sama sekali. Silakan buka langsung tautan terkait dan telaah isinya menggunakan panduan di bawah ini:
+                  </p>
+                </div>
+              </div>
 
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">
-              2. Ruang Lingkup &amp; Periode
-            </h3>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Cakupan: {report.scopeAndPeriod.scope.join(', ')} ·{' '}
-              {report.scopeAndPeriod.totalDocuments} dokumen ({report.scopeAndPeriod.uniqueDocuments}{' '}
-              unik) dari {report.scopeAndPeriod.uniqueSources} sumber independen.
-            </p>
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">3. Ringkasan Eksekutif</h3>
-            <p className="text-sm text-slate-300 leading-relaxed">{report.executiveSummary}</p>
-          </section>
-
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-slate-100">4. Temuan Utama</h3>
-            {report.keyFindings.length === 0 ? (
-              <div className="text-xs text-slate-400">Belum ada temuan klaim.</div>
-            ) : (
-              <div className="divide-y divide-slate-800/80 border-t border-b border-slate-800">
-                {report.keyFindings.map((f) => (
-                  <div key={f.id} className="py-3 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <EpistemicLabelText label={f.epistemicLabel} />
-                      <VerificationStatusText status={f.verificationStatus} />
-                      <span className="text-xs font-mono tabular-nums text-slate-400">
-                        {Math.round(f.confidence * 100)}%
+              <div className="space-y-4">
+                {report.manualAccessRequests.map((req) => (
+                  <div
+                    key={req.id}
+                    className="rounded-lg border border-amber-800/50 bg-amber-950/15 p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-slate-100">
+                        {req.sourceName}
                       </span>
+                      <a
+                        href={req.targetUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-cyan-300 hover:underline break-all"
+                      >
+                        <span>Buka Situs</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      </a>
                     </div>
-                    <p className="text-sm text-slate-100 leading-relaxed">{f.statement}</p>
-                    <div className="text-xs text-slate-500">
-                      Referensi bukti: {f.evidenceIds.join(', ') || 'Tidak ada bukti tertaut'}
+                    <div className="text-xs text-slate-300 leading-relaxed">
+                      <span className="text-amber-300 font-medium">Kendala akses: </span>
+                      {req.reason} {req.impactNote}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-400 break-all">
+                      {req.targetUrl}
+                    </div>
+                    <div className="pt-1 space-y-1">
+                      <div className="text-xs font-medium text-slate-200">
+                        Tips Penelaahan Manual:
+                      </div>
+                      <ol className="list-decimal pl-5 space-y-1 text-xs text-slate-300 leading-relaxed">
+                        {req.tips.map((tip, tipIdx) => (
+                          <li key={tipIdx}>{tip}</li>
+                        ))}
+                      </ol>
                     </div>
                   </div>
                 ))}
               </div>
-            )}
-          </section>
+            </section>
+          )}
 
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">
-              5. Observasi Statistik &amp; Pemisahan Nada Media
-            </h3>
-            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
-              {report.statisticalObservations.map((obs, i) => (
-                <li key={i}>{obs}</li>
-              ))}
-            </ul>
-            <p className="text-xs text-slate-400 pt-1 leading-relaxed">
-              Catatan metodologi: {report.publicSentimentDisclaimer.methodologicalStatement}
-            </p>
-          </section>
-
-          <section className="space-y-2.5">
-            <h3 className="text-sm font-semibold text-slate-100">6. Jaringan Entitas</h3>
-            <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800 text-xs">
-              {report.entityNetworkSummary.slice(0, 12).map((r, i) => (
-                <div key={i} className="py-2 flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-200">
-                    <span className="font-medium">{r.source}</span>{' '}
-                    <span className="text-slate-400">
-                      {formatRelationshipLabel(r.relationship)}
-                    </span>{' '}
-                    <span className="font-medium">{r.target}</span>
-                  </span>
-                  <span className="text-slate-400">
-                    {EPISTEMIC_STATUS_LABELS[r.status as keyof typeof EPISTEMIC_STATUS_LABELS] ||
-                      r.status}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="space-y-2.5">
-            <h3 className="text-sm font-semibold text-slate-100">7. Linimasa Peristiwa</h3>
-            <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800 text-xs">
-              {report.timeline.map((t, i) => (
-                <div key={i} className="py-2 flex items-start justify-between gap-4">
-                  <span className="text-slate-200">{t.description}</span>
-                  <span className="text-slate-400 tabular-nums shrink-0">
-                    {formatTimestamp(t.timestamp)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">8. Bukti Pendukung</h3>
-            <p className="text-sm text-slate-300 leading-relaxed">
-              Sebanyak {supportingClaimsCount} dari {report.keyFindings.length} klaim didukung langsung oleh{' '}
-              {bundle.evidence.length} unit kutipan bukti yang berasal dari{' '}
-              {report.scopeAndPeriod.uniqueSources} sumber independen.
-            </p>
-          </section>
-
-          <section className="space-y-2.5">
-            <h3 className="text-sm font-semibold text-slate-100">
-              9. Bukti Kontradiktif &amp; Catatan Audit
-            </h3>
-            {report.contradictoryOrDisputed.length === 0 ? (
-              <div className="text-xs text-slate-400">
-                Tidak ada kontradiksi atau sengketa audit terbuka.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
-                {report.contradictoryOrDisputed.map((c) => (
-                  <div key={c.claimId} className="py-2.5 space-y-1 text-xs">
-                    <VerificationStatusText status={c.verificationStatus} />
-                    <div className="text-sm text-slate-100">{c.assertion}</div>
-                    {c.auditorNotes && <div className="text-slate-400">{c.auditorNotes}</div>}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section className="space-y-3">
-            <h3 className="text-sm font-semibold text-slate-100">
-              10. Penilaian Keandalan Sumber &amp; Disambiguasi Entitas
-            </h3>
-            <div className="space-y-4 text-xs">
-              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
-                {report.sourceReliabilityAssessment.length === 0 ? (
-                  <div className="py-2 text-slate-500">Belum ada sumber terukur.</div>
-                ) : (
-                  report.sourceReliabilityAssessment.map((src) => (
-                    <div key={src.sourceName} className="py-2 space-y-0.5">
-                      <div className="flex justify-between font-medium text-slate-200 tabular-nums">
-                        <span>{src.sourceName}</span>
-                        <span className="text-slate-400">
-                          {src.documentCount} dok ({src.sharePercent}%) · {src.duplicateCount}{' '}
-                          duplikat
-                        </span>
-                      </div>
-                      <div className="text-slate-400">{src.assessment}</div>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="divide-y divide-slate-800/70 border-t border-b border-slate-800">
-                {report.entityDisambiguationSummary.canonicalGroups.slice(0, 8).map((g) => {
-                  const meta = getEntityMeta(g.entityType);
-                  return (
-                    <div
-                      key={`${g.entityType}:${g.canonicalValue}`}
-                      className="py-2 flex items-start justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-slate-200 font-medium">
-                          {meta.label}: <span className="font-mono">{g.canonicalValue}</span>
-                        </div>
-                        <div className="text-slate-400 truncate">
-                          Varian: {g.variants.join(', ')}
-                        </div>
-                      </div>
-                      <span className="text-slate-400 tabular-nums shrink-0">
-                        {g.evidenceCount} bukti
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">
-              11. Keterbatasan Metodologis
-            </h3>
-            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
-              {report.uncertaintiesAndLimitations.map((u, i) => (
-                <li key={`u-${i}`}>{u}</li>
-              ))}
-            </ul>
-          </section>
-
-          <section className="space-y-2">
-            <h3 className="text-sm font-semibold text-slate-100">12. Saran Tindak Lanjut</h3>
-            <ul className="list-disc pl-5 text-sm text-slate-300 space-y-1.5 leading-relaxed">
-              {report.followUpSuggestions.map((f, i) => (
-                <li key={`f-${i}`}>{f}</li>
-              ))}
-            </ul>
-          </section>
+          <footer className="border-t border-slate-800/80 pt-4 text-xs text-slate-500 leading-relaxed">
+            Sorotan kuning menandai kesimpulan analitis dan dinamika bukti paling menentukan. Rincian matriks klaim, ID bukti asal, keandalan sumber, dan linimasa teknis tersedia pada halaman Analitik.
+          </footer>
         </article>
       </div>
     </div>

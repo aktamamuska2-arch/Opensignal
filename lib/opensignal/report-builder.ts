@@ -1,7 +1,9 @@
 import { computeDeterministicAnalytics, type DeterministicAnalyticsSummary } from './analytics';
+import { buildManualAccessRequests, type ManualAccessRequest } from './manual-access';
 import type {
   AgentRunRecord,
   ClaimRecord,
+  ConnectorRunRecord,
   DocumentRecord,
   EntityRecord,
   EpistemicLabel,
@@ -9,6 +11,11 @@ import type {
   InvestigationRecord,
   RelationshipRecord,
 } from './types';
+
+export interface AnalyticalParagraph {
+  heading: string;
+  paragraph: string;
+}
 
 export interface StructuredIntelligenceReport {
   generatedAt: string;
@@ -23,6 +30,8 @@ export interface StructuredIntelligenceReport {
     uniqueSources: number;
   };
   executiveSummary: string;
+  analyticalParagraphs: AnalyticalParagraph[];
+  manualAccessRequests: ManualAccessRequest[];
   keyFindings: Array<{
     id: string;
     statement: string;
@@ -69,6 +78,122 @@ export interface StructuredIntelligenceReport {
   followUpSuggestions: string[];
 }
 
+export interface HighlightSegment {
+  text: string;
+  highlighted: boolean;
+}
+
+export function parseHighlightSegments(input: string): HighlightSegment[] {
+  const segments: HighlightSegment[] = [];
+  const regex = /(?:==([\s\S]+?)==|<mark>([\s\S]+?)<\/mark>)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = regex.exec(input)) !== null) {
+    if (match.index > lastIndex) {
+      segments.push({ text: input.slice(lastIndex, match.index), highlighted: false });
+    }
+    const content = (match[1] ?? match[2] ?? '').trim();
+    if (content) {
+      segments.push({ text: content, highlighted: true });
+    }
+    lastIndex = regex.lastIndex;
+  }
+
+  if (lastIndex < input.length) {
+    segments.push({ text: input.slice(lastIndex), highlighted: false });
+  }
+
+  return segments.length > 0 ? segments : [{ text: input, highlighted: false }];
+}
+
+function buildDeterministicEvaluativeParagraphs(params: {
+  investigation: InvestigationRecord;
+  analytics: DeterministicAnalyticsSummary;
+  safeFindings: StructuredIntelligenceReport['keyFindings'];
+  disputedCount: number;
+  verifiedFactsCount: number;
+  sourceReliabilityAssessment: StructuredIntelligenceReport['sourceReliabilityAssessment'];
+  auditorOverallAssessment?: string | null;
+  manualAccessRequests: ManualAccessRequest[];
+}): AnalyticalParagraph[] {
+  const {
+    investigation,
+    analytics,
+    safeFindings,
+    disputedCount,
+    verifiedFactsCount,
+    sourceReliabilityAssessment,
+    auditorOverallAssessment,
+    manualAccessRequests,
+  } = params;
+
+  if (analytics.counts.collectedDocuments === 0 && safeFindings.length === 0) {
+    return [
+      {
+        heading: 'Kesiapan Akuisisi & Cakupan Awal',
+        paragraph: `Investigasi terhadap objektif "${investigation.objective}" ==belum memiliki basis bukti primer yang memadai untuk menghasilkan evaluasi substantif== karena belum ada dokumen yang berhasil diakuisisi secara otomatis. Pada fase ini, gambaran lintas variabel belum terbentuk sehingga setiap dugaan awal masih bersifat spekulatif sampai jalur akuisisi menyeluruh maupun penelaahan manual dijalankan.`,
+      },
+      {
+        heading: 'Evaluasi Kesenjangan Informasi',
+        paragraph:
+          manualAccessRequests.length > 0
+            ? `Keterbatasan akses otomatis pada ${manualAccessRequests.length} sumber kunci ==mengharuskan verifikasi manual langsung oleh analis agar konteks persoalan tidak timpang== sebelum kesimpulan investigasi ditetapkan.`
+            : `==Diperlukan eksekusi alur kerja eksplorasi awal lintas variabel== agar agen dapat memetakan konteks umum sebelum mengerucut ke pertanyaan spesifik pengguna.`,
+      },
+    ];
+  }
+
+  const dominantSource = sourceReliabilityAssessment[0];
+  const toneLabels: Record<string, string> = {
+    positive: 'cenderung positif/konstruktif',
+    negative: 'bermuatan kritis atau negatif',
+    neutral: 'informatif dan netral',
+    mixed: 'terbelah secara campuran',
+  };
+  const toneDesc = toneLabels[analytics.mediaTone.dominantTone] ?? 'beragam';
+  const topEntities = analytics.entityDisambiguation.canonicalGroups
+    .slice(0, 3)
+    .map((g) => g.canonicalValue);
+
+  const p1Highlight =
+    dominantSource && dominantSource.sharePercent > 65
+      ? `==lanskap informasi saat ini masih sangat bertumpu pada satu kanal dominan (${dominantSource.sourceName}, ${dominantSource.sharePercent}%) sehingga berisiko memunculkan sudut pandang tunggal==`
+      : `==keterkaitan lintas ${analytics.counts.uniqueSources} sumber independen memperlihatkan pola interaksi antar variabel dengan nada pemberitaan ${toneDesc}==`;
+
+  const paragraph1 = `Dalam pemetaan menyeluruh terhadap objektif "${investigation.objective}", korpus investigasi menghimpun ${analytics.counts.uniqueDocuments} dokumen unik yang terhubung melalui ${analytics.entityDisambiguation.canonicalEntitiesCount} entitas kanonis${
+    topEntities.length > 0 ? ` dengan poros utama pada ${topEntities.join(', ')}` : ''
+  }. Secara makro, ${p1Highlight}. Meskipun terdapat ${analytics.expressedOpinions.opinionStatementCount} ekspresi opini di dalam wacana yang terekam, pola tersebut mencerminkan dinamika liputan sampel semata dan tidak dapat disamakan dengan sentimen populasi secara luas.`;
+
+  const topVerified = safeFindings.find((f) => f.epistemicLabel === 'FACT');
+  const topClaim = safeFindings[0];
+  const p2Core = topVerified
+    ? `==temuan paling kokoh menunjukkan bahwa ${topVerified.statement.replace(/\.$/, '')} dengan dukungan bukti terverifikasi langsung==`
+    : topClaim
+      ? `==klaim utama mengenai "${topClaim.statement.replace(/\.$/, '')}" baru berstatus ${topClaim.epistemicLabel} dan belum mencapai ambang kepastian faktual penuh==`
+      : `==relasi bukti yang terkumpul belum membentuk rantai verifikasi faktual yang tuntas==`;
+
+  const paragraph2 = `Evaluasi kedalaman bukti antara klaim dan rujukan primer mengungkapkan komposisi ${verifiedFactsCount} temuan faktual terkonfirmasi serta ${disputedCount} klaim yang masih menyisakan catatan ketidaklengkapan atau kontradiksi audit. Melalui penyaringan tersebut, ${p2Core}. Selain itu, deteksi terhadap ${analytics.counts.duplicateDocuments} duplikasi konten mempertegas pentingnya membedakan pengulangan sindikasi dari konfirmasi independen agar bobot keyakinan analitis tetap proporsional.`;
+
+  const hasAccessGaps = manualAccessRequests.length > 0;
+  const p3Highlight =
+    disputedCount > 0 || hasAccessGaps
+      ? `==kesimpulan terhadap pertanyaan inti pengguna harus ditempatkan secara hati-hati karena masih terdapat celah verifikasi dan ${hasAccessGaps ? `${manualAccessRequests.length} sumber yang tidak terjangkau secara otomatis` : `${disputedCount} klaim yang memerlukan triangulasi lanjut`}==`
+      : `==seluruh jalur pembuktian utama saling menguatkan dan memadai untuk menjawab pertanyaan inti pengguna secara terukur==`;
+
+  const auditorTail = auditorOverallAssessment
+    ? ` Penilaian menyeluruh Auditor menegaskan bahwa ${auditorOverallAssessment.charAt(0).toLowerCase() + auditorOverallAssessment.slice(1).replace(/\.$/, '')}.`
+    : '';
+
+  const paragraph3 = `Menjawab langsung fokus pertanyaan dalam investigasi ini, ${p3Highlight}.${auditorTail} Dengan demikian, analisis akhir menempatkan bobot tertinggi pada jejak bukti yang terverifikasi lintas variabel sambil menjaga jarak kritis terhadap narasi yang belum memiliki konfirmasi primer.`;
+
+  return [
+    { heading: 'Gambaran Luas & Dinamika Antar Variabel', paragraph: paragraph1 },
+    { heading: 'Evaluasi Kekuatan Bukti & Ketegangan Temuan', paragraph: paragraph2 },
+    { heading: 'Kesimpulan Evaluatif terhadap Objektif', paragraph: paragraph3 },
+  ];
+}
+
 export function buildStructuredReport(params: {
   investigation: InvestigationRecord;
   documents: DocumentRecord[];
@@ -77,6 +202,7 @@ export function buildStructuredReport(params: {
   relationships: RelationshipRecord[];
   claims: ClaimRecord[];
   agentRuns: AgentRunRecord[];
+  connectorRuns?: ConnectorRunRecord[];
 }): StructuredIntelligenceReport {
   const {
     investigation,
@@ -86,6 +212,7 @@ export function buildStructuredReport(params: {
     relationships,
     claims,
     agentRuns,
+    connectorRuns = [],
   } = params;
 
   const analytics = computeDeterministicAnalytics({
@@ -190,9 +317,18 @@ export function buildStructuredReport(params: {
         : 'Kontribusi sumber seimbang dalam cakupan investigasi.',
   }));
 
-  const latestAuditorRun = [...agentRuns]
-    .reverse()
-    .find((r) => r.agent_role === 'auditor' && r.output_json);
+  const sortedAgentRuns = [...agentRuns].sort((a, b) =>
+    b.start_time.localeCompare(a.start_time)
+  );
+  const latestAuditorRun = sortedAgentRuns.find(
+    (r) => r.agent_role === 'auditor' && r.output_json && !r.output_json.evaluative_report
+  );
+  const latestReportRun = sortedAgentRuns.find(
+    (r) =>
+      r.output_json &&
+      typeof r.output_json.evaluative_report === 'object' &&
+      r.output_json.evaluative_report !== null
+  );
 
   const followUpSuggestions: string[] = [];
   if (
@@ -220,6 +356,49 @@ export function buildStructuredReport(params: {
     );
   }
 
+  const manualAccessRequests = buildManualAccessRequests({
+    investigation,
+    connectorRuns,
+    documents,
+    agentRuns: sortedAgentRuns,
+  });
+
+  const aiParagraphsRaw = (
+    latestReportRun?.output_json?.evaluative_report as
+      | { analytical_paragraphs?: Array<{ heading?: unknown; paragraph?: unknown }> }
+      | undefined
+  )?.analytical_paragraphs;
+
+  const aiParagraphs: AnalyticalParagraph[] = Array.isArray(aiParagraphsRaw)
+    ? aiParagraphsRaw
+        .filter(
+          (p): p is { heading: string; paragraph: string } =>
+            typeof p?.heading === 'string' &&
+            typeof p?.paragraph === 'string' &&
+            p.paragraph.trim().length > 30
+        )
+        .map((p) => ({ heading: p.heading.trim(), paragraph: p.paragraph.trim() }))
+    : [];
+
+  const auditorOverallAssessment =
+    typeof latestAuditorRun?.output_json?.overall_assessment === 'string'
+      ? latestAuditorRun.output_json.overall_assessment
+      : null;
+
+  const analyticalParagraphs =
+    aiParagraphs.length >= 2
+      ? aiParagraphs
+      : buildDeterministicEvaluativeParagraphs({
+          investigation,
+          analytics,
+          safeFindings,
+          disputedCount,
+          verifiedFactsCount,
+          sourceReliabilityAssessment,
+          auditorOverallAssessment,
+          manualAccessRequests,
+        });
+
   return {
     generatedAt: investigation.updated_at || investigation.created_at,
     isDemoData: investigation.is_demo,
@@ -233,6 +412,8 @@ export function buildStructuredReport(params: {
       uniqueSources: analytics.counts.uniqueSources,
     },
     executiveSummary,
+    analyticalParagraphs,
+    manualAccessRequests,
     keyFindings: safeFindings,
     statisticalObservations,
     mediaToneAnalysis: analytics.mediaTone,
@@ -249,95 +430,45 @@ export function buildStructuredReport(params: {
   };
 }
 
+function toMarkdownHighlight(text: string): string {
+  return text.replace(/==([\s\S]+?)==/g, '<mark>$1</mark>');
+}
+
 export function reportToMarkdown(report: StructuredIntelligenceReport, title: string): string {
   const lines: string[] = [];
   lines.push(`# Laporan Intelijen OpenSignal: ${title}`);
-  lines.push(`- Dibuat pada: ${report.generatedAt}`);
-  lines.push(`- Status Data: ${report.isDemoData ? 'DATA CONTOH (DEMO)' : 'HASIL AKUISISI NYATA'}`);
-  lines.push('');
-  lines.push('## 1. Objektif Investigasi');
-  lines.push(report.objective || '-');
-  lines.push('');
-  lines.push('## 2. Ruang Lingkup & Periode Pengumpulan');
-  lines.push(`- Cakupan: ${report.scopeAndPeriod.scope.join(', ') || 'Umum'}`);
-  lines.push(`- Periode: ${report.scopeAndPeriod.createdAt} s/d ${report.scopeAndPeriod.updatedAt}`);
   lines.push(
-    `- Volume: ${report.scopeAndPeriod.totalDocuments} dokumen (${report.scopeAndPeriod.uniqueDocuments} unik) dari ${report.scopeAndPeriod.uniqueSources} sumber`
+    `_Dibuat pada ${report.generatedAt} · ${
+      report.isDemoData ? 'Data Contoh (Demo)' : 'Hasil Akuisisi Aktif'
+    }_`
   );
   lines.push('');
-  lines.push('## 3. Ringkasan Eksekutif');
-  lines.push(report.executiveSummary);
+  lines.push(`**Objektif:** ${report.objective || '-'}`);
   lines.push('');
-  lines.push('## 4. Temuan Utama');
-  if (report.keyFindings.length === 0) {
-    lines.push('_Belum ada klaim yang diekstrak._');
-  } else {
-    for (const f of report.keyFindings) {
+
+  for (const section of report.analyticalParagraphs) {
+    lines.push(`## ${section.heading}`);
+    lines.push(toMarkdownHighlight(section.paragraph));
+    lines.push('');
+  }
+
+  if (report.manualAccessRequests.length > 0) {
+    lines.push('## Permohonan Akses & Telaah Manual Pengguna');
+    lines.push(
+      'Beberapa sumber berikut tidak dapat diakses secara otomatis oleh sistem sehingga memerlukan penelaahan manual dari Anda:'
+    );
+    lines.push('');
+    for (const req of report.manualAccessRequests) {
+      lines.push(`### ${req.sourceName}`);
       lines.push(
-        `- **[${f.epistemicLabel}]** (${f.verificationStatus}, keyakinan ${Math.round(
-          f.confidence * 100
-        )}%): ${f.statement} _(Bukti: ${f.evidenceIds.join(', ') || 'tidak ada'})_`
+        `Situs target: ${req.targetUrl}. Alasan kendala: ${req.reason} Dampak terhadap investigasi: ${req.impactNote}`
       );
+      lines.push('**Tips Penelaahan Manual:**');
+      for (const tip of req.tips) {
+        lines.push(`- ${tip}`);
+      }
+      lines.push('');
     }
-  }
-  lines.push('');
-  lines.push('## 5. Observasi Statistik Deterministik & Sentimen Media vs Opini');
-  for (const obs of report.statisticalObservations) {
-    lines.push(`- ${obs}`);
-  }
-  lines.push(`- Batas Generalisasi Populasi: ${report.publicSentimentDisclaimer.methodologicalStatement}`);
-  lines.push('');
-  lines.push('## 6. Jaringan Entitas & Disambiguasi Kanonis');
-  lines.push(
-    `- Entitas Kanonis: ${report.entityDisambiguationSummary.canonicalEntitiesCount} grup (${report.entityDisambiguationSummary.mergedAliasesCount} alias digabungkan)`
-  );
-  for (const rel of report.entityNetworkSummary) {
-    lines.push(
-      `- ${rel.source} —[${rel.relationship} | ${rel.status}]→ ${rel.target} (Bukti: ${
-        rel.evidenceIds.join(', ') || '-'
-      })`
-    );
-  }
-  lines.push('');
-  lines.push('## 7. Linimasa Observasi');
-  for (const t of report.timeline) {
-    lines.push(`- \`${t.timestamp}\` — ${t.description}`);
-  }
-  lines.push('');
-  lines.push('## 8. Bukti Pendukung');
-  for (const ev of report.supportingEvidence) {
-    lines.push(`- **${ev.id}** (${ev.provenance.source_name}): "${ev.excerpt.slice(0, 200)}"`);
-  }
-  lines.push('');
-  lines.push('## 9. Bukti Kontradiktif / Catatan Audit');
-  if (report.contradictoryOrDisputed.length === 0) {
-    lines.push('- Tidak ada kontradiksi kritis yang tercatat.');
-  } else {
-    for (const c of report.contradictoryOrDisputed) {
-      lines.push(`- **${c.verificationStatus}**: ${c.assertion} — _${c.auditorNotes}_`);
-    }
-  }
-  lines.push('');
-  lines.push('## 10. Penilaian Keandalan Sumber & Disambiguasi Entitas');
-  for (const s of report.sourceReliabilityAssessment) {
-    lines.push(
-      `- **${s.sourceName}**: ${s.documentCount} dokumen (${s.sharePercent}%, ${s.duplicateCount} duplikat) — ${s.assessment}`
-    );
-  }
-  for (const g of report.entityDisambiguationSummary.canonicalGroups.slice(0, 8)) {
-    lines.push(
-      `- Kanonis [${g.entityType}] **${g.canonicalValue}** (${g.evidenceCount} bukti; varian: ${g.variants.join(', ')})`
-    );
-  }
-  lines.push('');
-  lines.push('## 11. Ketidakpastian & Keterbatasan');
-  for (const u of report.uncertaintiesAndLimitations) {
-    lines.push(`- ${u}`);
-  }
-  lines.push('');
-  lines.push('## 12. Saran Riset Lanjutan');
-  for (const s of report.followUpSuggestions) {
-    lines.push(`- ${s}`);
   }
 
   return lines.join('\n');

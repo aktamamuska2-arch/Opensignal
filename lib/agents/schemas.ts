@@ -148,3 +148,82 @@ export const AuditorOutputSchema = z.object({
 });
 
 export type AuditorOutput = z.infer<typeof AuditorOutputSchema>;
+
+export const DynamicWorkflowPlanSchema = z.object({
+  suggested_title: z.string().default(''),
+  understood_intent: z.string().default(''),
+  strategy_summary: z.string().default(''),
+  extracted_targets: z
+    .array(
+      z.object({
+        kind: z.enum(['domain', 'ip', 'asn', 'package', 'url', 'topic', 'location']),
+        value: z.string(),
+        ecosystem: z.string().optional(),
+      })
+    )
+    .default([]),
+  constraints_applied: z.array(z.string()).default([]),
+  selected_connectors: z
+    .array(
+      z.object({
+        connector_id: z.string(),
+        label: z.string().default(''),
+        params: z.record(z.string(), z.unknown()).default({}),
+        rationale: z.string().default(''),
+      })
+    )
+    .default([]),
+  include_entity_extraction: z.boolean().default(true),
+  include_report: z.boolean().default(true),
+  stop_conditions: z.array(z.string()).default([]),
+});
+
+export type DynamicWorkflowPlanOutput = z.infer<typeof DynamicWorkflowPlanSchema>;
+
+export const AdaptiveStrategyDecisionSchema = z.object({
+  exploration_phase: z
+    .enum(['BROAD_OVERVIEW', 'TARGETED_DEEP_DIVE', 'QUESTION_SYNTHESIS'])
+    .default('TARGETED_DEEP_DIVE'),
+  strategy_mode: z
+    .enum([
+      'EXPAND_LEADS',
+      'RESOLVE_CONTRADICTION',
+      'FILL_DATA_GAP',
+      'PIVOT_SOURCE',
+      'CONCLUDE',
+    ])
+    .default('CONCLUDE'),
+  should_continue: z.boolean().default(false),
+  adaptation_reason: z.string().default(''),
+  proposed_branches: z
+    .array(
+      z.object({
+        connector_id: z.string(),
+        label: z.string(),
+        rationale: z.string(),
+        action_type: z
+          .enum(['ADD_CONNECTOR_TASK', 'FOLLOWUP_QUERY'])
+          .default('FOLLOWUP_QUERY'),
+        params: z.record(z.string(), z.unknown()).default({}),
+        is_new_target: z.boolean().default(true),
+      })
+    )
+    .default([]),
+});
+
+export type AdaptiveStrategyDecisionOutput = z.infer<typeof AdaptiveStrategyDecisionSchema>;
+
+export const EvaluativeReportSchema = z.object({
+  analytical_paragraphs: z
+    .array(
+      z.object({
+        heading: z.string(),
+        paragraph: z.string(),
+      })
+    )
+    .min(2)
+    .max(6),
+});
+
+export type EvaluativeReportOutput = z.infer<typeof EvaluativeReportSchema>;
+
