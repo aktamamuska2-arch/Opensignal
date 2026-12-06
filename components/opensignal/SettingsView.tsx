@@ -130,7 +130,7 @@ export function SettingsView({
   };
 
   return (
-    <div className="p-6 max-w-6xl mx-auto space-y-6 h-full overflow-y-auto">
+    <div className="p-4 md:p-6 max-w-6xl mx-auto space-y-5 md:space-y-6 h-full overflow-y-auto">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-100">Pengaturan Agen &amp; Sistem</h1>

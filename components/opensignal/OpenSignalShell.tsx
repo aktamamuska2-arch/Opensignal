@@ -5,17 +5,23 @@ import {
   BarChart3,
   Bot,
   Database,
+  Ellipsis,
   FileText,
   History,
   LogOut,
+  Monitor,
   Network,
   PlugZap,
   Plus,
   Search,
   Settings,
+  Smartphone,
+  Tablet,
   UserCheck,
   Workflow,
+  X,
 } from 'lucide-react';
+import { useDeviceKind } from '@/hooks/use-device';
 import { AuthGate, AuthProvider, useAuth } from './AuthContext';
 import { WorkflowWorkspace } from './WorkflowWorkspace';
 import { IntelligenceWorkstationView } from './IntelligenceWorkstationView';
@@ -88,6 +94,8 @@ function AuthenticatedWorkstation({
   initialConnectors: ConnectorDefinition[];
 }) {
   const { authFetch, actorId, logout } = useAuth();
+  const device = useDeviceKind();
+  const [moreOpen, setMoreOpen] = useState(false);
   const [activePage, setActivePage] = useState<WorkspacePageId>(initialPage);
   const [investigations, setInvestigations] = useState<InvestigationRecord[]>([]);
   const [bundle, setBundle] = useState<InvestigationBundle | null>(null);
@@ -295,24 +303,55 @@ function AuthenticatedWorkstation({
     );
   }
 
+  const DeviceIcon = device.kind === 'mobile' ? Smartphone : device.kind === 'tablet' ? Tablet : Monitor;
+  const shortLabels: Partial<Record<WorkspacePageId, string>> = {
+    workspace: 'Graf',
+    workflow: 'Alur',
+    evidence: 'Bukti',
+    connectors: 'Sumber',
+    agents: 'Agen',
+  };
+  const primaryNav = navGroups[0].items.slice(0, 3).concat(navGroups[1].items.slice(0, 2));
+  const moreNav = navGroups.flatMap((group) =>
+    group.items.filter((item) => !primaryNav.some((p) => p.id === item.id))
+  );
+
+  const selectPage = (page: WorkspacePageId) => {
+    setActivePage(page);
+    setMoreOpen(false);
+  };
+
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#090D12] text-slate-100 overflow-hidden">
-      {/* Strict 3-Zone Top Bar: Brand + Selector | Cmd+K Search | Primary CTA + Account */}
-      <header className="h-12 px-4 border-b border-slate-800 bg-[#0D131C] flex items-center justify-between gap-4 shrink-0 no-print">
-        <div className="flex items-center gap-4 min-w-0">
+    <div
+      data-device={device.kind}
+      className="h-dvh w-full flex flex-col bg-[#090D12] text-slate-100 overflow-hidden"
+    >
+      {/* Top Bar: Brand + Device Mode | Cmd+K Search | Primary CTA + Account */}
+      <header className="min-h-12 px-3 md:px-4 py-2 md:py-0 border-b border-slate-800 bg-[#0D131C] flex flex-wrap md:flex-nowrap items-center justify-between gap-2 md:gap-4 shrink-0 no-print">
+        <div className="flex items-center gap-2 md:gap-4 min-w-0 flex-1 md:flex-none">
           <button
             type="button"
-            onClick={() => setActivePage('workspace')}
+            onClick={() => selectPage('workspace')}
             className="text-base font-bold tracking-tight text-slate-100 hover:text-cyan-300 whitespace-nowrap shrink-0"
           >
             OpenSignal
           </button>
 
+          <span
+            title={`Terdeteksi: ${device.label}${
+              device.isTouch ? ' (layar sentuh)' : ''
+            } — tata letak ${device.kind} aktif`}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-slate-700 bg-[#111924] text-[10px] font-medium text-slate-400 shrink-0"
+          >
+            <DeviceIcon className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+            <span>{device.label}</span>
+          </span>
+
           <select
             aria-label="Pilih Investigasi Aktif"
             value={bundle.investigation.id}
             onChange={(e) => loadInvestigation(e.target.value)}
-            className="bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100 max-w-[240px] truncate focus:outline-none focus:border-cyan-500"
+            className="hidden md:block bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs text-slate-100 max-w-[240px] truncate focus:outline-none focus:border-cyan-500"
           >
             {investigations.map((inv) => (
               <option key={inv.id} value={inv.id}>
@@ -322,7 +361,7 @@ function AuthenticatedWorkstation({
           </select>
 
           {loadingBundle && (
-            <span className="text-xs text-cyan-400 whitespace-nowrap">Memuat...</span>
+            <span className="hidden md:inline text-xs text-cyan-400 whitespace-nowrap">Memuat...</span>
           )}
         </div>
 
@@ -338,7 +377,7 @@ function AuthenticatedWorkstation({
           <kbd className="text-[11px] font-mono text-slate-500">⌘K</kbd>
         </button>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-1.5 md:gap-2.5 shrink-0">
           {actorId && (
             <span className="hidden lg:inline-flex items-center gap-1.5 text-xs text-slate-400">
               <UserCheck className="w-3.5 h-3.5 text-slate-500" />
@@ -348,31 +387,60 @@ function AuthenticatedWorkstation({
 
           <button
             type="button"
+            onClick={() => setCommandOpen(true)}
+            aria-label="Cari entitas, klaim, atau halaman"
+            className="md:hidden inline-flex items-center justify-center w-9 h-9 rounded-md border border-slate-700 bg-[#141D28] text-slate-300"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setNewInvOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 text-xs font-semibold rounded-md bg-cyan-600 hover:bg-cyan-500 text-white whitespace-nowrap shrink-0 min-h-9"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Investigasi Baru</span>
+            <span className="hidden sm:inline">Investigasi Baru</span>
           </button>
 
           <button
             type="button"
             onClick={() => logout()}
             title="Keluar sesi autentikasi"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] hover:bg-slate-800 text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-slate-700 bg-[#141D28] hover:bg-slate-800 text-slate-300 hover:text-white whitespace-nowrap shrink-0 min-h-9"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Keluar</span>
           </button>
         </div>
+
+        {/* Mobile: full-width investigation selector on its own row */}
+        <div className="md:hidden w-full order-last flex items-center gap-2">
+          <label htmlFor="mobile-investigation" className="sr-only">
+            Pilih Investigasi Aktif
+          </label>
+          <select
+            id="mobile-investigation"
+            value={bundle.investigation.id}
+            onChange={(e) => loadInvestigation(e.target.value)}
+            className="flex-1 min-w-0 bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1.5 text-xs text-slate-100 truncate focus:outline-none focus:border-cyan-500"
+          >
+            {investigations.map((inv) => (
+              <option key={inv.id} value={inv.id}>
+                {inv.title}
+              </option>
+            ))}
+          </select>
+          {loadingBundle && <span className="text-xs text-cyan-400 whitespace-nowrap">Memuat…</span>}
+        </div>
       </header>
 
       {/* Main Navigation Rail + Active Page Content */}
       <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
-        {/* Streamlined 2-Group Left Navigation Rail */}
+        {/* Desktop-only left navigation rail */}
         <nav
           aria-label="Navigasi Utama OpenSignal"
-          className="md:w-52 border-b md:border-b-0 md:border-r border-slate-800 bg-[#0C1118] flex md:flex-col gap-3 p-2.5 overflow-x-auto md:overflow-y-auto shrink-0 no-print"
+          className="hidden md:flex md:w-52 md:flex-col md:border-r border-slate-800 bg-[#0C1118] gap-3 p-2.5 md:overflow-y-auto shrink-0 no-print"
         >
           {navGroups.map((group) => (
             <div key={group.label} className="flex md:flex-col gap-1 shrink-0">
@@ -386,7 +454,7 @@ function AuthenticatedWorkstation({
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setActivePage(item.id)}
+                    onClick={() => selectPage(item.id)}
                     className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       active
                         ? 'bg-[#162231] text-cyan-300 border border-cyan-900/60'
@@ -403,7 +471,7 @@ function AuthenticatedWorkstation({
         </nav>
 
         {/* Active View Viewport */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090D12]">
+        <main className="flex-1 min-w-0 min-h-0 overflow-hidden bg-[#090D12] pb-16 md:pb-0">
           {activePage === 'workspace' && (
             <IntelligenceWorkstationView
               key={`${bundle.investigation.id}:${focusEntityId || ''}:${focusClaimId || ''}`}
@@ -493,6 +561,93 @@ function AuthenticatedWorkstation({
           )}
         </main>
       </div>
+
+      {/* Mobile bottom navigation: all 9 pages stay reachable */}
+      <nav
+        aria-label="Navigasi Seluler"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 border-t border-slate-800 bg-[#0C1118]/95 backdrop-blur supports-[backdrop-filter]:bg-[#0C1118]/80 no-print safe-area-bottom"
+      >
+        <div className="flex items-stretch">
+          {primaryNav.map((item) => {
+            const Icon = item.Icon;
+            const active = activePage === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => selectPage(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex-1 flex flex-col items-center justify-center gap-0.5 pt-2 pb-1.5 min-h-[56px] text-[10px] font-medium ${
+                  active ? 'text-cyan-300' : 'text-slate-400'
+                }`}
+              >
+                <Icon className={`w-5 h-5 ${active ? 'text-cyan-300' : 'text-slate-400'}`} />
+                <span className="leading-none">{shortLabels[item.id] ?? item.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMoreOpen(true)}
+            aria-label="Halaman lainnya"
+            aria-expanded={moreOpen}
+            className={`flex-1 flex flex-col items-center justify-center gap-0.5 pt-2 pb-1.5 min-h-[56px] text-[10px] font-medium ${
+              moreNav.some((i) => i.id === activePage) ? 'text-cyan-300' : 'text-slate-400'
+            }`}
+          >
+            <Ellipsis className="w-5 h-5" />
+            <span className="leading-none">Lainnya</span>
+          </button>
+        </div>
+      </nav>
+
+      {moreOpen && (
+        <div
+          className="md:hidden fixed inset-0 z-50 bg-black/70 flex items-end"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Halaman Lainnya"
+          onClick={() => setMoreOpen(false)}
+        >
+          <div
+            className="w-full bg-[#0E141C] border-t border-slate-700 rounded-t-2xl p-4 pb-6 space-y-3 max-h-[80vh] overflow-y-auto safe-area-bottom"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-slate-100">Halaman Lainnya</div>
+              <button
+                type="button"
+                onClick={() => setMoreOpen(false)}
+                aria-label="Tutup menu"
+                className="p-1.5 rounded-md text-slate-400 hover:text-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {moreNav.map((item) => {
+                const Icon = item.Icon;
+                const active = activePage === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => selectPage(item.id)}
+                    className={`flex items-center gap-2 px-3 py-3 rounded-lg border text-xs font-medium min-h-[48px] ${
+                      active
+                        ? 'bg-[#162231] text-cyan-300 border-cyan-900/60'
+                        : 'bg-[#121923] text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cmd+K Command Palette & New Investigation Modal */}
       <CommandPaletteModal

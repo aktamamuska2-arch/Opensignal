@@ -1,7 +1,15 @@
 node_modules/
 .next/
 coverage/
+.data/
 .DS_Store
 *.log
 .env*
 !.env.example
+/freebuff-sites-build/
+/.open-next/
+/.wrangler/
+.dev.vars
+freebuff-sites-build/
+.open-next/
+.sites-secrets/

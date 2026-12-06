@@ -708,9 +708,9 @@ function DesignCanvasInner({
       )}
 
       {/* Main 3-Panel Split */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
         {/* LEFT PANEL: Node & Source Library */}
-        <aside className="w-60 shrink-0 border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+        <aside className="w-full h-[30vh] lg:h-auto lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
           <div className="p-3 border-b border-slate-800 space-y-2">
             <div className="text-xs font-semibold text-slate-200">Pustaka Simpul</div>
             <div className="relative">
@@ -772,7 +772,7 @@ function DesignCanvasInner({
         {/* CENTER PANEL: Draft Blueprint Canvas */}
         <div
           ref={canvasWrapRef}
-          className="flex-1 relative min-w-0 bg-[#090D12]"
+          className="h-[55vh] shrink-0 lg:h-auto lg:flex-1 relative min-w-0 bg-[#090D12]"
           data-testid="design-canvas-container"
         >
           <div className="absolute top-3 left-3 z-10 flex items-center gap-2">
@@ -850,7 +850,7 @@ function DesignCanvasInner({
         </div>
 
         {/* RIGHT PANEL: Draft Node Inspector + Immutable Versions */}
-        <aside className="w-76 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+        <aside className="w-full lg:w-76 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0 h-[45vh] lg:h-auto">
           <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-200">Inspektor Simpul</span>
             {selectedNode && (

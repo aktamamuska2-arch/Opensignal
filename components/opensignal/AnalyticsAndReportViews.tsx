@@ -59,7 +59,7 @@ export function AnalyticsView({
   const hasEnoughTrendPoints = analytics.trendSeries.length >= 3;
 
   return (
-    <div className="p-6 max-w-7xl mx-auto space-y-6 h-full overflow-y-auto">
+    <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-5 md:space-y-6 h-full overflow-y-auto">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-xl font-bold text-slate-100">Analitik Deterministik</h1>
@@ -410,7 +410,7 @@ export function IntelligenceReportView({ bundle }: { bundle: InvestigationBundle
   ).length;
 
   return (
-    <div className="p-6 h-full overflow-y-auto">
+    <div className="p-4 md:p-6 h-full overflow-y-auto">
       <div className="max-w-[72ch] mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-4 no-print">
           <div>

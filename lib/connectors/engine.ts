@@ -56,11 +56,29 @@ interface PolicyFetchOptions {
   abortSignal?: AbortSignal;
   dnsLookupFn?: DnsLookupFn;
   fetchFn?: typeof fetch;
+  /** Absolute epoch ms after which no attempt or retry may start. */
+  deadline?: number;
+}
+
+function assertDeadline(deadline: number | undefined): void {
+  if (deadline !== undefined && Date.now() >= deadline) {
+    throw new Error(
+      'Batas waktu total permintaan konektor terlampaui: sumber terlalu lambat atau tidak merespons.'
+    );
+  }
 }
 
 const responseCache = new Map<string, CacheEntry>();
 const circuitBreakers = new Map<string, CircuitState>();
 const connectorCallTimestamps = new Map<string, number[]>();
+const connectorNextAllowedAt = new Map<string, number>();
+const connectorCooldownUntil = new Map<string, number>();
+const connectorUnreachableUntil = new Map<string, number>();
+
+/** Providers such as GDELT keep throttling an IP for a while after a burst; fail fast instead of re-waiting. */
+const THROTTLE_COOLDOWN_MS = 60_000;
+/** After a network failure, avoid stacking more slow timeout attempts on every click. */
+const UNREACHABLE_COOLDOWN_MS = 15_000;
 
 const MAX_RESPONSE_BYTES = 1_500_000;
 const MAX_REDIRECT_HOPS = 5;
@@ -70,6 +88,23 @@ export function __resetConnectorStateForTests(): void {
   responseCache.clear();
   circuitBreakers.clear();
   connectorCallTimestamps.clear();
+  connectorNextAllowedAt.clear();
+  connectorCooldownUntil.clear();
+  connectorUnreachableUntil.clear();
+}
+
+function getUnreachableRemainingMs(connectorId: string): number {
+  return Math.max(0, (connectorUnreachableUntil.get(connectorId) ?? 0) - Date.now());
+}
+
+function getCooldownRemainingMs(connectorId: string): number {
+  return Math.max(0, (connectorCooldownUntil.get(connectorId) ?? 0) - Date.now());
+}
+
+function cooldownMessage(connector: ConnectorDefinition, remainingMs: number): string {
+  return `HTTP 429 RATE_LIMITED: ${connector.name} sedang membatasi permintaan dari alamat ini. Coba lagi dalam ${Math.ceil(
+    remainingMs / 1000
+  )} detik.`;
 }
 
 function stripHtmlTags(html: string): string {
@@ -89,6 +124,34 @@ function decodeXmlEntities(str: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'");
+}
+
+interface GdeltArticle {
+  url?: string;
+  title?: string;
+  seendate?: string;
+  domain?: string;
+  language?: string;
+}
+
+/**
+ * GDELT answers throttling and malformed queries with HTTP 200 + plain text.
+ * Treat non-JSON payloads as errors instead of letting JSON.parse report the wrong cause.
+ */
+function parseGdeltArticles(text: string, status: number): GdeltArticle[] {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) {
+    if (/limit requests|too many requests|rate limit/i.test(trimmed)) {
+      throw new Error(
+        'HTTP 429 RATE_LIMITED: GDELT membatasi 1 permintaan setiap 5 detik. Tunggu ±6 detik lalu coba lagi.'
+      );
+    }
+    throw new Error(
+      `GDELT mengembalikan respons bukan JSON (HTTP ${status}): ${trimmed.slice(0, 180) || '(kosong)'}`
+    );
+  }
+  const data = JSON.parse(trimmed) as { articles?: GdeltArticle[] };
+  return Array.isArray(data.articles) ? data.articles : [];
 }
 
 function assertNotAborted(signal?: AbortSignal): void {
@@ -147,6 +210,23 @@ export async function resolveAndAssertPublicHost(
       );
     }
   }
+}
+
+async function awaitMinInterval(
+  connector: ConnectorDefinition,
+  abortSignal?: AbortSignal
+): Promise<void> {
+  const gap = connector.minIntervalMs ?? 0;
+  if (gap <= 0) return;
+
+  const nextAllowed = connectorNextAllowedAt.get(connector.id) ?? 0;
+  // Never block a request for longer than one spacing window: report it as throttled instead.
+  const waitMs = Math.min(nextAllowed - Date.now(), gap + 1_000);
+  if (waitMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+    assertNotAborted(abortSignal);
+  }
+  connectorNextAllowedAt.set(connector.id, Date.now() + gap);
 }
 
 function enforceConnectorRateLimit(connector: ConnectorDefinition): void {
@@ -231,6 +311,10 @@ async function fetchWithPolicy(
   const externalSignal = policyOpts.abortSignal;
 
   assertNotAborted(externalSignal);
+  assertDeadline(policyOpts.deadline);
+  await awaitMinInterval(connector, externalSignal);
+  assertNotAborted(externalSignal);
+  assertDeadline(policyOpts.deadline);
   enforceConnectorRateLimit(connector);
 
   let currentUrl = url;
@@ -248,18 +332,56 @@ async function fetchWithPolicy(
       }
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    const timer = setTimeout(() => timeoutController.abort(new Error('Timeout konektor.')), connector.timeoutMs);
+    let timedOut = false;
+    const attemptTimeoutMs = policyOpts.deadline
+      ? Math.max(1_000, Math.min(connector.timeoutMs, policyOpts.deadline - Date.now()))
+      : connector.timeoutMs;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort(new Error('Timeout konektor.'));
+    }, attemptTimeoutMs);
 
     try {
-      const res = await fetchImpl(currentUrl, {
-        ...currentInit,
-        redirect: 'manual',
-        signal: timeoutController.signal,
-        headers: {
-          'User-Agent': 'OpenSignal-OSINT-Research/1.0 (+public-interest-research)',
-          ...(currentInit.headers || {}),
-        },
-      });
+      let res: Response;
+      try {
+        res = await fetchImpl(currentUrl, {
+          ...currentInit,
+          redirect: 'manual',
+          signal: timeoutController.signal,
+          headers: {
+            'User-Agent': 'OpenSignal-OSINT-Research/1.0 (+public-interest-research)',
+            ...(currentInit.headers || {}),
+          },
+        });
+      } catch (fetchErr) {
+        if (externalSignal?.aborted) {
+          throw new Error('Eksekusi konektor dibatalkan (AbortSignal).');
+        }
+        if (timedOut) {
+          throw new Error(
+            `Waktu tunggu konektor habis (${attemptTimeoutMs} ms): sumber tidak merespons tepat waktu.`
+          );
+        }
+        const detail = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        const cause = (fetchErr as { cause?: unknown })?.cause;
+        const causeCode =
+          cause && typeof cause === 'object' && 'code' in cause
+            ? String((cause as { code?: unknown }).code || '')
+            : '';
+
+        // Transient socket resets (common on slow, heavily loaded public APIs) are retried.
+        const backoff = (connector.minIntervalMs ?? 800) + Math.floor(Math.random() * 250);
+        const enoughTimeLeft =
+          policyOpts.deadline === undefined || Date.now() + backoff + 2_000 < policyOpts.deadline;
+        if (retries > 0 && enoughTimeLeft) {
+          await new Promise((r) => setTimeout(r, backoff));
+          return fetchWithPolicy(connector, url, init, retries - 1, policyOpts);
+        }
+
+        throw new Error(
+          `Koneksi ke sumber gagal${causeCode ? ` (${causeCode})` : ''}: ${detail}`
+        );
+      }
 
       // Check manual redirect statuses
       if (res.status >= 300 && res.status < 400) {
@@ -286,11 +408,17 @@ async function fetchWithPolicy(
 
       if ((res.status === 429 || res.status >= 500) && retries > 0) {
         await res.body?.cancel?.().catch(() => {});
-        const retryAfter = Number(res.headers?.get?.('retry-after') || '1');
-        const jitter = Math.floor(Math.random() * 200);
-        const waitMs = Math.min(2500, Math.max(200, retryAfter * 1000) + jitter);
-        await new Promise((r) => setTimeout(r, waitMs));
-        return fetchWithPolicy(connector, url, init, retries - 1, policyOpts);
+        const retryAfter = Number(res.headers?.get?.('retry-after') || '0');
+        const jitter = Math.floor(Math.random() * 250);
+        const waitMs = connector.minIntervalMs
+          ? connector.minIntervalMs + jitter
+          : Math.min(2500, Math.max(200, retryAfter * 1000) + jitter);
+        const enoughTimeLeft =
+          policyOpts.deadline === undefined || Date.now() + waitMs + 2_000 < policyOpts.deadline;
+        if (enoughTimeLeft) {
+          await new Promise((r) => setTimeout(r, waitMs));
+          return fetchWithPolicy(connector, url, init, retries - 1, policyOpts);
+        }
       }
 
       const text = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES, externalSignal);
@@ -386,7 +514,35 @@ export async function testConnectorHealth(
     };
   }
 
+  const cooldownMs = getCooldownRemainingMs(connectorId);
+  if (cooldownMs > 0) {
+    return {
+      connectorId,
+      ok: false,
+      status: 'RATE_LIMITED',
+      latencyMs: 0,
+      message: cooldownMessage(connector, cooldownMs),
+    };
+  }
+
+  const unreachableMs = getUnreachableRemainingMs(connectorId);
+  if (unreachableMs > 0) {
+    return {
+      connectorId,
+      ok: false,
+      status: 'FAILED',
+      latencyMs: 0,
+      message: `Sumber terakhir kali tidak dapat dijangkau. Coba lagi dalam ${Math.ceil(
+        unreachableMs / 1000
+      )} detik.`,
+    };
+  }
+
   const started = Date.now();
+  const healthPolicyOpts: PolicyFetchOptions = {
+    ...policyOpts,
+    deadline: policyOpts.deadline ?? started + connector.timeoutMs + 2_000,
+  };
   try {
     let probeUrl = connector.endpoint;
     if (connector.id === 'google_doh') probeUrl = 'https://dns.google/resolve?name=example.org&type=A';
@@ -399,7 +555,9 @@ export async function testConnectorHealth(
     else if (connector.id === 'wayback_cdx') probeUrl = 'https://web.archive.org/cdx/search/cdx?url=example.org&output=json&limit=1';
     else if (connector.id === 'pypi_json') probeUrl = 'https://pypi.org/pypi/requests/json';
     else if (connector.id === 'npm_registry') probeUrl = 'https://registry.npmjs.org/next/latest';
-    else if (connector.id === 'gdelt_doc') probeUrl = 'https://api.gdeltproject.org/api/v2/doc/doc?query=domain&mode=ArtList&maxrecords=1&format=json';
+    else if (connector.id === 'gdelt_doc')
+      probeUrl =
+        'https://api.gdeltproject.org/api/v2/doc/doc?query=sourcelang%3Aenglish&mode=ArtList&maxrecords=1&timespan=1d&format=json';
     else if (connector.id === 'stackexchange_api') probeUrl = 'https://api.stackexchange.com/2.3/info?site=stackoverflow';
 
     const init: RequestInit = {};
@@ -419,8 +577,26 @@ export async function testConnectorHealth(
       init.body = JSON.stringify({ domain: 'example.org' });
     }
 
-    const res = await fetchWithPolicy(connector, probeUrl, init, 0, policyOpts);
+    const res = await fetchWithPolicy(connector, probeUrl, init, 0, healthPolicyOpts);
     const latencyMs = Date.now() - started;
+
+    // Some providers reply 200 with an error/limitation notice in plain text.
+    if (connector.id === 'gdelt_doc' && !res.text.trim().startsWith('{')) {
+      const throttled = /limit requests|too many requests/i.test(res.text);
+      if (throttled) {
+        connectorCooldownUntil.set(connector.id, Date.now() + THROTTLE_COOLDOWN_MS);
+      }
+      return {
+        connectorId,
+        ok: false,
+        status: throttled ? 'RATE_LIMITED' : 'FAILED',
+        latencyMs,
+        message: throttled
+          ? `GDELT sedang membatasi (HTTP ${res.status}, ${latencyMs} ms): 1 permintaan / 5 detik. Coba lagi sebentar.`
+          : `GDELT menolak kueri probe (HTTP ${res.status}): ${res.text.trim().slice(0, 160)}`,
+      };
+    }
+
     const ok = res.status >= 200 && res.status < 400;
     return {
       connectorId,
@@ -432,12 +608,16 @@ export async function testConnectorHealth(
         : `Endpoint merespons HTTP ${res.status}.`,
     };
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Koneksi ke endpoint gagal.';
+    if (/Koneksi ke sumber gagal|Waktu tunggu konektor|Batas waktu total/.test(message)) {
+      connectorUnreachableUntil.set(connectorId, Date.now() + UNREACHABLE_COOLDOWN_MS);
+    }
     return {
       connectorId,
       ok: false,
       status: 'FAILED',
       latencyMs: Date.now() - started,
-      message: err instanceof Error ? err.message : 'Koneksi ke endpoint gagal.',
+      message,
     };
   }
 }
@@ -487,6 +667,38 @@ export async function executeConnector(
       documents: [],
       rawSummary: 'Eksekusi dibatalkan sebelum dimulai.',
       error: 'Eksekusi konektor dibatalkan (AbortSignal).',
+    };
+  }
+
+  // Fail fast while the provider is still throttling or unreachable
+  const unreachableMs = getUnreachableRemainingMs(connector.id);
+  if (unreachableMs > 0) {
+    const msg = `Sumber ${connector.name} terakhir kali tidak dapat dijangkau. Coba lagi dalam ${Math.ceil(
+      unreachableMs / 1000
+    )} detik.`;
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'FAILED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: [],
+      rawSummary: msg,
+      error: msg,
+    };
+  }
+
+  const cooldownMs = getCooldownRemainingMs(connector.id);
+  if (cooldownMs > 0) {
+    return {
+      connectorId: connector.id,
+      requestSignature,
+      status: 'RATE_LIMITED',
+      cached: false,
+      executionTimeMs: Date.now() - started,
+      documents: [],
+      rawSummary: cooldownMessage(connector, cooldownMs),
+      error: cooldownMessage(connector, cooldownMs),
     };
   }
 
@@ -544,6 +756,8 @@ export async function executeConnector(
     abortSignal: input.abortSignal,
     dnsLookupFn: input.dnsLookupFn,
     fetchFn: input.fetchFn,
+    // Hard ceiling so a slow/unreachable provider never leaves the request hanging.
+    deadline: started + (connector.id === 'gdelt_doc' ? 30_000 : connector.timeoutMs * 2 + 5_000),
   };
 
   try {
@@ -728,17 +942,13 @@ export async function executeConnector(
         query
       )}&mode=ArtList&maxrecords=${maxRecords}&timespan=${encodeURIComponent(timespan)}&format=json`;
       const res = await fetchWithPolicy(connector, url, {}, 2, policyOpts);
+      if (res.status === 429) {
+        throw new Error(
+          'HTTP 429 RATE_LIMITED: GDELT membatasi 1 permintaan setiap 5 detik. Tunggu ±6 detik lalu coba lagi.'
+        );
+      }
       if (res.status >= 400) throw new Error(`GDELT API merespons HTTP ${res.status}.`);
-      const data = JSON.parse(res.text) as {
-        articles?: Array<{
-          url?: string;
-          title?: string;
-          seendate?: string;
-          domain?: string;
-          language?: string;
-        }>;
-      };
-      const articles = Array.isArray(data.articles) ? data.articles.slice(0, maxRecords) : [];
+      const articles = parseGdeltArticles(res.text, res.status).slice(0, maxRecords);
       for (const art of articles) {
         if (!art.url) continue;
         docs.push(
@@ -854,21 +1064,24 @@ export async function executeConnector(
       const ecosystem = String(
         input.params.ecosystem || (connector.id === 'pypi_json' ? 'pypi' : 'npm')
       ).toLowerCase();
-      const effectiveUrl =
-        ecosystem === 'pypi'
-          ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`
-          : `https://registry.npmjs.org/${encodeURIComponent(pkg)}`;
+      const isPypi = connector.id === 'pypi_json';
+      // npm serves the full packument (often >1.5MB); the /latest manifest is small and sufficient.
+      const effectiveUrl = isPypi
+        ? `https://pypi.org/pypi/${encodeURIComponent(pkg)}/json`
+        : `https://registry.npmjs.org/${encodeURIComponent(pkg)}/latest`;
       const res = await fetchWithPolicy(connector, effectiveUrl, {}, 2, policyOpts);
       if (res.status >= 400) throw new Error(`Registri paket merespons HTTP ${res.status}.`);
       const data = JSON.parse(res.text) as Record<string, unknown>;
-      const latestVersion =
-        ecosystem === 'pypi'
-          ? (data.info as { version?: string } | undefined)?.version
-          : (data['dist-tags'] as { latest?: string } | undefined)?.latest;
-      const desc =
-        ecosystem === 'pypi'
-          ? (data.info as { summary?: string } | undefined)?.summary
-          : String(data.description || '');
+      const latestVersion = isPypi
+        ? (data.info as { version?: string } | undefined)?.version
+        : typeof data.version === 'string'
+          ? data.version
+          : undefined;
+      const desc = isPypi
+        ? (data.info as { summary?: string } | undefined)?.summary
+        : typeof data.description === 'string'
+          ? data.description
+          : '';
       docs.push(
         makeDoc({
           investigationId: input.investigationId,
@@ -1005,6 +1218,11 @@ export async function executeConnector(
     }
 
     const isRateLimited = msg.includes('429') || msg.includes('RATE_LIMITED');
+    if (isRateLimited) {
+      connectorCooldownUntil.set(connector.id, Date.now() + THROTTLE_COOLDOWN_MS);
+    } else if (/Koneksi ke sumber gagal|Waktu tunggu konektor|Batas waktu total/.test(msg)) {
+      connectorUnreachableUntil.set(connector.id, Date.now() + UNREACHABLE_COOLDOWN_MS);
+    }
     return {
       connectorId: connector.id,
       requestSignature,

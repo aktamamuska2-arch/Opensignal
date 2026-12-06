@@ -57,7 +57,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (tokenRef.current) {
         headers.set('Authorization', `Bearer ${tokenRef.current}`);
       }
-      const res = await fetch('/api/auth/status', { headers });
+      const res = await fetch('/api/auth/status', { headers, cache: 'no-store' });
       if (!res.ok) {
         setState((prev) => ({ ...prev, checking: false }));
         return;
@@ -247,7 +247,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   if (checking) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#090D12] text-slate-300">
+      <div className="h-dvh w-full flex items-center justify-center bg-[#090D12] text-slate-300">
         <div className="text-xs font-mono text-cyan-400">
           Memeriksa status sesi autentikasi OpenSignal...
         </div>
@@ -289,7 +289,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="min-h-screen w-screen bg-[#090D12] text-slate-100 flex items-center justify-center p-4">
+    <div className="min-h-dvh w-full bg-[#090D12] text-slate-100 flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-[#0E141C] border border-slate-800 rounded-xl p-6 space-y-5 shadow-2xl">
         <div className="flex items-start gap-3">
           <div className="p-2.5 rounded-lg bg-cyan-950/50 border border-cyan-800/60 text-cyan-400 shrink-0">

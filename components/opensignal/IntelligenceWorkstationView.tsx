@@ -252,7 +252,7 @@ export function IntelligenceWorkstationView({
             </span>
           </label>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full">
             {(
               [
                 ['DIRECTLY_OBSERVED', 'Teramati', '#14B8A6', 'none'],
@@ -352,9 +352,9 @@ export function IntelligenceWorkstationView({
       </div>
 
       {/* Flowsint-Style 3-Panel Split: Left Directory | Center Graph | Right Inspector */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
         {/* LEFT PANEL */}
-        <aside className="w-64 lg:w-72 border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0 shrink-0">
+        <aside className="w-full h-[30vh] lg:h-auto lg:w-72 border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#0D131B] flex flex-col min-h-0 shrink-0">
           <div className="p-2 border-b border-slate-800 flex items-center gap-1">
             <button
               type="button"
@@ -449,7 +449,10 @@ export function IntelligenceWorkstationView({
         </aside>
 
         {/* CENTER PANEL: Living Force-Directed Graph */}
-        <div className="flex-1 min-w-0 relative" data-testid="knowledge-graph-canvas">
+        <div
+          className="h-[55vh] shrink-0 lg:h-auto lg:flex-1 min-w-0 relative"
+          data-testid="knowledge-graph-canvas"
+        >
           <ForceKnowledgeGraph
             entities={filteredEntities}
             relationships={visibleEdges}
@@ -472,7 +475,7 @@ export function IntelligenceWorkstationView({
         </div>
 
         {/* RIGHT INSPECTOR PANEL */}
-        <aside className="w-80 lg:w-88 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0 shrink-0">
+        <aside className="w-full h-[45vh] lg:h-auto lg:w-88 border-t lg:border-t-0 lg:border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0 shrink-0">
           <div className="px-4 py-2.5 border-b border-slate-800 flex items-center justify-between">
             <span className="text-xs font-semibold text-slate-200">
               {selectedClaim
@@ -752,7 +755,7 @@ export function IntelligenceWorkstationView({
         </div>
 
         {dockExpanded && (
-          <div className="h-44 border-t border-slate-800/80 px-4 py-2.5 overflow-y-auto">
+          <div className="h-44 border-t border-slate-800/80 px-4 py-2.5 overflow-auto">
             {bundle.logs.length === 0 ? (
               <div className="text-xs text-slate-500 py-4 text-center">
                 Belum ada catatan eksekusi pada investigasi ini.

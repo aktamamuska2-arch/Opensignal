@@ -579,10 +579,10 @@ function LiveInvestigationCanvasInner({
       )}
 
       {/* Split: Read-Only Graph + Right Runtime/Approval Inspector */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden">
         <div
           ref={canvasWrapRef}
-          className="flex-1 relative min-w-0 bg-[#090D12]"
+          className="h-[55vh] shrink-0 lg:h-auto lg:flex-1 relative min-w-0 bg-[#090D12]"
           data-testid="live-canvas-container"
         >
           <div className="absolute top-3 left-3 z-10 flex items-center gap-3 bg-[#111822]/95 border border-slate-800 rounded-md px-3 py-1.5 text-xs">
@@ -636,7 +636,7 @@ function LiveInvestigationCanvasInner({
         </div>
 
         {/* Right Panel: Proposals, Task Retry, and Live Event Stream */}
-        <aside className="w-88 shrink-0 border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0">
+        <aside className="w-full lg:w-88 shrink-0 border-t lg:border-t-0 lg:border-l border-slate-800 bg-[#0D131B] flex flex-col min-h-0 h-[45vh] lg:h-auto">
           <div className="flex-1 overflow-y-auto p-4 space-y-5">
             {/* Branch Proposals & Approval */}
             <section className="space-y-2.5">

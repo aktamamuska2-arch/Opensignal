@@ -99,7 +99,7 @@ export function EvidenceExplorerView({
   return (
     <div className="flex flex-col h-full bg-[#090D12] overflow-hidden">
       {/* Header & Tabs */}
-      <div className="px-6 py-4 border-b border-slate-800 bg-[#0D131B] flex flex-wrap items-center justify-between gap-4 shrink-0">
+      <div className="px-4 py-3 md:px-6 md:py-4 border-b border-slate-800 bg-[#0D131B] flex flex-wrap items-center justify-between gap-3 md:gap-4 shrink-0">
         <div>
           <h1 className="text-lg font-bold text-slate-100">Bukti, Dokumen &amp; Klaim</h1>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -151,18 +151,18 @@ export function EvidenceExplorerView({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Saring kutipan, sumber, klaim..."
-              className="bg-[#101721] border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-100 w-64 focus:outline-none focus:border-cyan-500"
+              className="bg-[#101721] border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-100 w-full sm:w-64 focus:outline-none focus:border-cyan-500"
             />
           </div>
         </div>
       </div>
 
       {/* Split Table + Detail Inspector */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
         {/* Left High-Density Table */}
-        <div className="flex-1 min-w-0 overflow-y-auto">
+        <div className="flex-1 min-w-0 min-h-0 overflow-auto">
           {tab === 'evidence' && (
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full min-w-[680px] text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-[#0D131B] border-b border-slate-800 text-slate-400 z-10">
                 <tr>
                   <th className="py-2.5 px-4 font-medium w-28">ID Bukti</th>
@@ -258,7 +258,7 @@ export function EvidenceExplorerView({
           )}
 
           {tab === 'documents' && (
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full min-w-[560px] text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-[#0D131B] border-b border-slate-800 text-slate-400 z-10">
                 <tr>
                   <th className="py-2.5 px-4 font-medium">Dokumen Sumber</th>
@@ -308,7 +308,7 @@ export function EvidenceExplorerView({
           )}
 
           {tab === 'claims' && (
-            <table className="w-full text-left border-collapse text-xs">
+            <table className="w-full min-w-[600px] text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-[#0D131B] border-b border-slate-800 text-slate-400 z-10">
                 <tr>
                   <th className="py-2.5 px-4 font-medium w-36">Status Epistemik</th>
@@ -349,7 +349,7 @@ export function EvidenceExplorerView({
         </div>
 
         {/* Right Detail Inspector Pane */}
-        <aside className="w-88 shrink-0 border-l border-slate-800 bg-[#0D131B] p-4 overflow-y-auto space-y-4">
+        <aside className="w-full md:w-88 shrink-0 border-t md:border-t-0 md:border-l border-slate-800 bg-[#0D131B] p-4 overflow-y-auto space-y-4 max-h-[42vh] md:max-h-none">
           {tab === 'evidence' && activeEvidence && (
             <>
               <div className="flex items-center justify-between gap-2">

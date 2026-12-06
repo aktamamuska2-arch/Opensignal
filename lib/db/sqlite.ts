@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import path from 'node:path';
+import { isCloudflareWorkers, loadSqliteEngine, type EngineDatabase } from './sql-engine';
 import { buildDemoInvestigationBundle } from './seed';
 import { runSqliteMigrations, type SqliteDatabaseLike } from './migrations';
 import { decryptSecretAtRest, encryptSecretAtRest, redactSecrets } from '@/lib/opensignal/security';
@@ -35,14 +35,10 @@ import type {
   WorkflowVersionRecord,
 } from '@/lib/opensignal/types';
 
-interface SqliteClosableDatabase extends SqliteDatabaseLike {
-  close?: () => void;
-}
+type SqliteClosableDatabase = EngineDatabase;
 
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as {
-  DatabaseSync: new (path: string) => SqliteClosableDatabase;
-};
+// Resolved once per isolate/process: sql.js on Workers, file-backed SQLite elsewhere.
+const sqliteEngine = await loadSqliteEngine();
 
 function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
   if (!raw) return fallback;
@@ -54,6 +50,9 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 export function resolveSqlitePath(explicitPath?: string): string {
+  // Workers has no persistent filesystem; keep the workspace in isolate memory.
+  if (isCloudflareWorkers()) return ':memory:';
+
   const chosen =
     explicitPath?.trim() ||
     process.env.OPENSIGNAL_DB_PATH?.trim() ||
@@ -82,8 +81,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
 
   constructor(dbPath?: string) {
     this.resolvedPath = resolveSqlitePath(dbPath);
-    this.db = new DatabaseSync(this.resolvedPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db = sqliteEngine.open(this.resolvedPath);
     this.db.exec('PRAGMA foreign_keys = ON;');
     runSqliteMigrations(this.db);
     this.seedIfEmpty();
@@ -91,7 +89,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
 
   close(): void {
     try {
-      this.db.close?.();
+      this.db.close();
     } catch {
       // ignore close errors
     }

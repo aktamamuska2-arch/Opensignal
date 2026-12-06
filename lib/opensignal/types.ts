@@ -449,6 +449,8 @@ export interface ConnectorDefinition {
     requestsPerMinute: number;
     dailyQuotaLabel: string;
   };
+  /** Minimum spacing enforced between outbound calls (providers such as GDELT require 1 request / 5s). */
+  minIntervalMs?: number;
   timeoutMs: number;
   cacheTtlSeconds: number;
   supportedOperations: string[];

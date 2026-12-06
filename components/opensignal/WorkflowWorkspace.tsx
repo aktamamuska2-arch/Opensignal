@@ -26,45 +26,48 @@ export function WorkflowWorkspace({
   return (
     <div className="h-full flex flex-col bg-[#090D12] overflow-hidden">
       {/* Dual Canvas + Replay Sub-Navigation */}
-      <div className="h-10 px-4 border-b border-slate-800 bg-[#0B1017] flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-1">
+      <div className="min-h-10 px-2 md:px-4 py-1 border-b border-slate-800 bg-[#0B1017] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0">
           <button
             type="button"
             onClick={() => setSubTab('design')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 md:py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'design'
                 ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <PenTool className="w-3.5 h-3.5" />
-            <span>Kanvas Desain</span>
+            <span className="hidden sm:inline">Kanvas Desain</span>
+            <span className="sm:hidden">Desain</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSubTab('live')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 md:py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'live'
                 ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <Activity className="w-3.5 h-3.5" />
-            <span>Eksekusi Langsung</span>
+            <span className="hidden sm:inline">Eksekusi Langsung</span>
+            <span className="sm:hidden">Eksekusi</span>
           </button>
 
           <button
             type="button"
             onClick={() => setSubTab('replay')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 px-2.5 md:px-3 py-1.5 md:py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               subTab === 'replay'
                 ? 'bg-[#172333] text-cyan-300 border border-cyan-900/60'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <History className="w-3.5 h-3.5" />
-            <span>Replay Kronologis</span>
+            <span className="hidden sm:inline">Replay Kronologis</span>
+            <span className="sm:hidden">Replay</span>
           </button>
         </div>
 

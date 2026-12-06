@@ -45,7 +45,8 @@ function getSessionSigningSecret(): string {
   const dbPath = process.env.OPENSIGNAL_DB_PATH?.trim() || '.data/opensignal.sqlite';
   if (dbPath !== ':memory:' && process.env.NODE_ENV !== 'test') {
     try {
-      const dir = path.dirname(path.resolve(process.cwd(), dbPath));
+      // turbopackIgnore keeps the bundler from tracing the entire project for this dynamic path.
+      const dir = path.dirname(path.resolve(/*turbopackIgnore: true*/ process.cwd(), dbPath));
       const secretFile = path.join(dir, '.opensignal-session-secret');
       if (fs.existsSync(secretFile)) {
         const stored = fs.readFileSync(secretFile, 'utf8').trim();

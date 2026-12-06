@@ -1,4 +1,5 @@
-import { Pool } from 'pg';
+import { createRequire } from 'node:module';
+import type { Pool } from 'pg';
 import { redactSecrets } from '@/lib/opensignal/security';
 import type { CheckpointRow, CheckpointWriteRow } from './types';
 import type {
@@ -21,7 +22,12 @@ export class PostgresInvestigationAdapter {
     if (!url) {
       throw new Error('OPENSIGNAL_PG_URL atau DATABASE_URL tidak dikonfigurasi.');
     }
-    this.pool = new Pool({ connectionString: url, max: 10 });
+    // Loaded at runtime only when a Postgres URL is configured: keeps `pg` out of the
+    // Cloudflare Workers bundle, where it (and its optional pg-cloudflare) cannot resolve.
+    const requirePg = createRequire(import.meta.url);
+    const pgModuleName: string = String.fromCharCode(112, 103); // "pg", opaque to the bundler
+    const { Pool: PgPool } = requirePg(pgModuleName) as typeof import('pg');
+    this.pool = new PgPool({ connectionString: url, max: 10 });
   }
 
   async ensureSchema(): Promise<void> {
