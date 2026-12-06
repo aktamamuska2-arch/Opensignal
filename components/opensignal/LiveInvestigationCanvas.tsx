@@ -90,9 +90,9 @@ function LiveInvestigationCanvasInner({
   }, [bundle.investigation.active_version_id, manualVersionSelection, versions]);
   const [autonomyMode, setAutonomyMode] = useState<AutonomyMode>('SEMI_AUTONOMOUS');
   const [guardrails, setGuardrails] = useState<RunGuardrails>({
-    maxRounds: 3,
-    maxConnectorCalls: 14,
-    maxTokensBudget: 24000,
+    maxRounds: 5,
+    maxConnectorCalls: 24,
+    maxTokensBudget: 36000,
     maxParallelTasks: 4,
   });
 
@@ -592,10 +592,13 @@ function LiveInvestigationCanvasInner({
               aria-label="Maks Putaran"
               type="number"
               min={1}
-              max={4}
+              max={6}
               value={guardrails.maxRounds}
               onChange={(e) =>
-                setGuardrails((g) => ({ ...g, maxRounds: Number(e.target.value) || 2 }))
+                setGuardrails((g) => ({
+                  ...g,
+                  maxRounds: Math.min(6, Math.max(1, Number(e.target.value) || 5)),
+                }))
               }
               className="w-8 bg-transparent text-slate-100 text-center tabular-nums focus:outline-none"
             />
@@ -604,10 +607,13 @@ function LiveInvestigationCanvasInner({
               aria-label="Maks Panggilan Konektor"
               type="number"
               min={1}
-              max={40}
+              max={60}
               value={guardrails.maxConnectorCalls}
               onChange={(e) =>
-                setGuardrails((g) => ({ ...g, maxConnectorCalls: Number(e.target.value) || 12 }))
+                setGuardrails((g) => ({
+                  ...g,
+                  maxConnectorCalls: Math.min(60, Math.max(1, Number(e.target.value) || 24)),
+                }))
               }
               className="w-9 bg-transparent text-slate-100 text-center tabular-nums focus:outline-none"
             />

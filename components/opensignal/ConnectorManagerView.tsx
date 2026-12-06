@@ -108,17 +108,25 @@ export function ConnectorManagerView({
             ? { query: quickExecTarget.trim() || 'keamanan siber', language: 'id', country: 'ID', period: '7d', maxResults: 5 }
             : connector.id === 'groq_web_search'
               ? { query: quickExecTarget.trim() || 'cyber infrastructure', language: 'id' }
-              : connector.id === 'osv_api'
-                ? { packageName: quickExecTarget, ecosystem: 'npm' }
-                : connector.id === 'pypi_json' || connector.id === 'npm_registry'
-                  ? { packageName: quickExecTarget }
-                  : connector.id === 'public_url_fetch'
-                    ? {
-                        url: quickExecTarget.startsWith('http')
-                          ? quickExecTarget
-                          : `https://${quickExecTarget}`,
-                      }
-                    : { target: quickExecTarget, domain: quickExecTarget, url: quickExecTarget };
+              : connector.id === 'tavily_search'
+                ? { query: quickExecTarget.trim() || 'cyber infrastructure', topic: 'general', searchDepth: 'basic', maxResults: 5 }
+                : connector.id === 'firecrawl_keyless'
+                  ? /^https?:\/\//i.test(quickExecTarget.trim())
+                    ? { url: quickExecTarget.trim(), mode: 'scrape' }
+                    : { query: quickExecTarget.trim() || 'cyber infrastructure', mode: 'search', limit: 5 }
+                  : connector.id === 'gemini_web_search'
+                    ? { query: quickExecTarget.trim() || 'cyber infrastructure', language: 'id' }
+                    : connector.id === 'osv_api'
+                      ? { packageName: quickExecTarget, ecosystem: 'npm' }
+                      : connector.id === 'pypi_json' || connector.id === 'npm_registry'
+                        ? { packageName: quickExecTarget }
+                        : connector.id === 'public_url_fetch'
+                          ? {
+                              url: quickExecTarget.startsWith('http')
+                                ? quickExecTarget
+                                : `https://${quickExecTarget}`,
+                            }
+                          : { target: quickExecTarget, domain: quickExecTarget, url: quickExecTarget };
 
       const res = await authFetch('/api/connectors', {
         method: 'POST',

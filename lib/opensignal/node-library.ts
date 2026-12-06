@@ -134,6 +134,39 @@ export const NODE_LIBRARY: NodeLibraryItem[] = [
     outputPorts: [{ id: 'docs_out', label: 'Tautan & Konteks', dataType: 'documents' }],
     defaultConfig: { query: 'cybersecurity incident', language: 'id', focus: '' },
   },
+  {
+    type: 'acq_tavily_search',
+    label: 'Tavily AI Search',
+    category: 'acquisition',
+    description:
+      'Pencarian web AI berakurasi tinggi menggunakan Tavily API (atau mode keyless fallback) dengan skor relevansi & ringkasan.',
+    connectorId: 'tavily_search',
+    inputPorts: [{ id: 'query_in', label: 'Kueri Pencarian', dataType: 'query' }],
+    outputPorts: [{ id: 'docs_out', label: 'Hasil Tavily', dataType: 'documents' }],
+    defaultConfig: { query: 'cybersecurity incident', topic: 'general', searchDepth: 'basic', maxResults: 7 },
+  },
+  {
+    type: 'acq_firecrawl',
+    label: 'Firecrawl Keyless',
+    category: 'acquisition',
+    description:
+      'Pencarian web atau ekstraksi markdown halaman JS-rendered melalui Firecrawl v2 keyless tanpa API key.',
+    connectorId: 'firecrawl_keyless',
+    inputPorts: [{ id: 'query_in', label: 'Kueri / URL Publik', dataType: 'query' }],
+    outputPorts: [{ id: 'docs_out', label: 'Markdown & Tautan', dataType: 'documents' }],
+    defaultConfig: { query: 'cybersecurity incident', mode: 'search', limit: 5 },
+  },
+  {
+    type: 'acq_gemini_search',
+    label: 'Gemini Web Search (Last Resort)',
+    category: 'acquisition',
+    description:
+      'Instrumen pencarian jalan terakhir menggunakan Gemini API + Google Search grounding saat sumber primer/kedua gagal atau celah bukti krusial belum terpecahkan.',
+    connectorId: 'gemini_web_search',
+    inputPorts: [{ id: 'query_in', label: 'Kueri Jalan Terakhir', dataType: 'query' }],
+    outputPorts: [{ id: 'docs_out', label: 'Sitasi Google Search', dataType: 'documents' }],
+    defaultConfig: { query: 'cybersecurity incident verification', language: 'id', focus: '' },
+  },
 
   // B. Processing
   {

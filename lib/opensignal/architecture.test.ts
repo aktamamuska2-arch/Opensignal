@@ -19,7 +19,11 @@ import {
   reportToMarkdown,
 } from './report-builder';
 import { buildManualAccessRequests } from './manual-access';
-import { DEFAULT_GUARDRAILS } from '../orchestration/policy';
+import {
+  DEFAULT_GUARDRAILS,
+  evaluateRunBudget,
+  normalizeGuardrails,
+} from '../orchestration/policy';
 import { getRepository, resetRepositoryForTests } from '../db/sqlite';
 import {
   assertInvestigationAccess,
@@ -934,7 +938,10 @@ test('Phase 6: Strategic gpt-oss-120b assignment, Tier 1 GNews + HTML extraction
       });
       const proposedIds = evalRes.candidates.map((c) => c.connector_id);
       assert.equal(
-        proposedIds.includes('gnews_search') || proposedIds.includes('groq_web_search'),
+        proposedIds.includes('tavily_search') ||
+          proposedIds.includes('firecrawl_keyless') ||
+          proposedIds.includes('gnews_search') ||
+          proposedIds.includes('groq_web_search'),
         true
       );
     } finally {
@@ -950,8 +957,8 @@ test('Phase 7: Highlighted evaluative prose report, manual access tips for inacc
   );
   assert.equal(parsedSegs.some((s) => s.highlighted && s.text === 'korelasi kuat antar variabel utama'), true);
 
-  // 2. Funnel default guardrails start at 3 rounds (Umum -> Mulai Spesifik -> Spesifik Pertanyaan)
-  assert.equal(DEFAULT_GUARDRAILS.maxRounds, 3);
+  // 2. Funnel default guardrails start at 5 rounds (Umum -> Mulai Spesifik -> Spesifik Pertanyaan)
+  assert.equal(DEFAULT_GUARDRAILS.maxRounds, 5);
 
   const invBase = {
     id: 'inv-phase7',
@@ -1159,5 +1166,240 @@ test('Phase 7: Highlighted evaluative prose report, manual access tips for inacc
     } finally {
       if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
     }
+  });
+});
+
+test('Phase 8: Tavily Search, Firecrawl Keyless, Gemini Last-Resort Search, and 5-round + conditional 6th-round orchestrator limits', async () => {
+  // 1. Secret redaction covers Tavily & Gemini keys
+  const masked = redactSecrets(
+    'Failed with tvly-secretExampleKey1234567890 and AIzaSyDummyExampleKey1234567890'
+  );
+  assert.equal(masked.includes('tvly-secretExampleKey1234567890'), false);
+  assert.equal(masked.includes('AIzaSyDummyExampleKey1234567890'), false);
+
+  // 2. Policy guardrails: 5 normal rounds, Round 6 only with crucial new info, Round 7 forbidden
+  const normG = normalizeGuardrails();
+  assert.equal(normG.maxRounds, 5);
+  assert.equal(
+    evaluateRunBudget({
+      guardrails: normG,
+      currentRound: 5,
+      connectorCallsUsed: 2,
+      tokensUsed: 1000,
+    }).allowed,
+    true
+  );
+  assert.equal(
+    evaluateRunBudget({
+      guardrails: normG,
+      currentRound: 6,
+      connectorCallsUsed: 2,
+      tokensUsed: 1000,
+      hasCrucialNewInformation: false,
+    }).allowed,
+    false
+  );
+  const r6Crucial = evaluateRunBudget({
+    guardrails: normG,
+    currentRound: 6,
+    connectorCallsUsed: 2,
+    tokensUsed: 1000,
+    hasCrucialNewInformation: true,
+  });
+  assert.equal(r6Crucial.allowed, true);
+  assert.equal(r6Crucial.forcedRoundSix, true);
+  assert.equal(
+    evaluateRunBudget({
+      guardrails: normG,
+      currentRound: 7,
+      connectorCallsUsed: 2,
+      tokensUsed: 1000,
+      hasCrucialNewInformation: true,
+    }).allowed,
+    false
+  );
+
+  await withIsolatedDb(async () => {
+    // 3. Tavily connector filters private SSRF URLs and returns public docs + answer
+    const tvRes = await executeConnector({
+      connectorId: 'tavily_search',
+      investigationId: 'inv-p8',
+      params: { query: 'OpenSignal OSINT' },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            query: 'OpenSignal OSINT',
+            answer: 'Ringkasan bukti publik Tavily.',
+            results: [
+              {
+                url: 'https://example.org/report',
+                title: 'Public Report',
+                content: 'Fakta terverifikasi.',
+                score: 0.94,
+              },
+              {
+                url: 'http://127.0.0.1/internal',
+                title: 'Internal SSRF',
+                content: 'Must be filtered',
+                score: 0.99,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(tvRes.status, 'COMPLETED');
+    assert.equal(
+      tvRes.documents.some((d) => d.canonical_url === 'https://example.org/report'),
+      true
+    );
+    assert.equal(
+      tvRes.documents.some((d) => d.canonical_url.includes('127.0.0.1')),
+      false
+    );
+
+    // 4. Firecrawl Keyless search + SSRF block on private scrape URL
+    const fcSearchRes = await executeConnector({
+      connectorId: 'firecrawl_keyless',
+      investigationId: 'inv-p8',
+      params: { query: 'firecrawl keyless test', mode: 'search' },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            success: true,
+            data: {
+              web: [
+                {
+                  url: 'https://docs.example.org/post',
+                  title: 'Firecrawl Public Doc',
+                  markdown: 'Konten markdown publik.',
+                },
+                {
+                  url: 'http://169.254.169.254/latest/meta-data/',
+                  title: 'Metadata SSRF',
+                  markdown: 'Blocked',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    assert.equal(fcSearchRes.status, 'COMPLETED');
+    assert.equal(fcSearchRes.documents.length, 1);
+
+    const fcPrivateScrape = await executeConnector({
+      connectorId: 'firecrawl_keyless',
+      investigationId: 'inv-p8',
+      params: { url: 'http://127.0.0.1:8080/secret', mode: 'scrape' },
+    });
+    assert.equal(fcPrivateScrape.status, 'FAILED');
+
+    // 5. Gemini last-resort search connector maps grounding chunks safely
+    const gmRes = await executeConnector({
+      connectorId: 'gemini_web_search',
+      investigationId: 'inv-p8',
+      params: { query: 'verifikasi final insiden siber', language: 'id' },
+      geminiGenerateFn: async () => ({
+        text: 'Temuan terkonfirmasi dari otoritas terkait.',
+        groundingChunks: [
+          { web: { uri: 'https://www.cisa.gov/advisories/icsa-1', title: 'CISA Advisory' } },
+          { web: { uri: 'http://10.0.0.5/internal', title: 'Private' } },
+        ],
+      }),
+    });
+    assert.equal(gmRes.status, 'COMPLETED');
+    assert.equal(
+      gmRes.documents.some((d) => d.canonical_url === 'https://www.cisa.gov/advisories/icsa-1'),
+      true
+    );
+    assert.equal(
+      gmRes.documents.some((d) => d.canonical_url.includes('10.0.0.5')),
+      false
+    );
+
+    // 6. LangGraph E2E: stops at Round 5 without crucial info, extends to Round 6 ONLY when crucial new info is present
+    const repo = getRepository();
+    const nodes: WorkflowNode[] = [
+      {
+        id: 'n-dns-r5',
+        type: 'osintNode',
+        position: { x: 0, y: 0 },
+        data: {
+          nodeType: 'acq_dns',
+          label: 'DNS Awal',
+          category: 'acquisition',
+          connectorId: 'google_doh',
+          status: 'IDLE',
+          config: { target: 'example.org' },
+        },
+      },
+    ];
+    repo.createInvestigation({
+      id: 'inv-rounds-gate',
+      title: 'Uji Batas Putaran 5 vs 6',
+      objective: 'Verifikasi batas 5 putaran dan ekstensi darurat ke-6',
+      scope: [],
+      status: 'IDLE',
+      is_demo: false,
+      owner_id: 'alice',
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      workflow_nodes: nodes,
+      workflow_edges: [],
+    });
+
+    const runStopAt5 = await startLangGraphRun({
+      runId: 'run-stop-5',
+      investigationId: 'inv-rounds-gate',
+      autonomyMode: 'AUTONOMOUS',
+      guardrails: { maxRounds: 5, maxConnectorCalls: 24 },
+      testOverrides: {
+        syntheticCrucialNewInfo: false,
+        syntheticProposals: [
+          {
+            connector_id: 'google_doh',
+            label: 'Cabang Lanjutan',
+            rationale: 'Pendalaman putaran',
+            params: { target: 'example.org' },
+          },
+        ],
+        customTaskExecutor: async (node) => ({
+          status: 'COMPLETED',
+          outputPreview: `OK ${node.id}`,
+          connectorCallsDelta: 1,
+          tokensDelta: 20,
+        }),
+      },
+    });
+    assert.equal(runStopAt5.run.status, 'COMPLETED');
+    assert.equal(runStopAt5.run.current_round, 5);
+
+    const runExtendTo6 = await startLangGraphRun({
+      runId: 'run-extend-6',
+      investigationId: 'inv-rounds-gate',
+      autonomyMode: 'AUTONOMOUS',
+      guardrails: { maxRounds: 5, maxConnectorCalls: 24 },
+      testOverrides: {
+        syntheticCrucialNewInfo: true,
+        syntheticCrucialInfoSummary: 'Entitas C2 baru sangat informatif terdeteksi pada putaran 5.',
+        syntheticProposals: [
+          {
+            connector_id: 'google_doh',
+            label: 'Cabang Verifikasi Krusial',
+            rationale: 'Verifikasi temuan baru krusial',
+            params: { target: 'example.org' },
+          },
+        ],
+        customTaskExecutor: async (node) => ({
+          status: 'COMPLETED',
+          outputPreview: `OK ${node.id}`,
+          connectorCallsDelta: 1,
+          tokensDelta: 20,
+        }),
+      },
+    });
+    assert.equal(runExtendTo6.run.status, 'COMPLETED');
+    assert.equal(runExtendTo6.run.current_round, 6);
   });
 });

@@ -169,7 +169,7 @@ const MIGRATIONS: MigrationDef[] = [
         CREATE TABLE IF NOT EXISTS global_settings (
           id INTEGER PRIMARY KEY CHECK (id = 1),
           shared_key_fallback_enabled INTEGER NOT NULL DEFAULT 0,
-          max_orchestrator_rounds INTEGER NOT NULL DEFAULT 3
+          max_orchestrator_rounds INTEGER NOT NULL DEFAULT 5
         );
       `);
 
@@ -363,6 +363,15 @@ const MIGRATIONS: MigrationDef[] = [
     up(db) {
       db.prepare(
         `UPDATE agent_settings SET model = 'openai/gpt-oss-120b' WHERE role IN ('recon', 'auditor') AND model = 'qwen/qwen3.8-27b'`
+      ).run();
+    },
+  },
+  {
+    version: 4,
+    name: 'default_max_orchestrator_rounds_five',
+    up(db) {
+      db.prepare(
+        `UPDATE global_settings SET max_orchestrator_rounds = 5 WHERE id = 1 AND max_orchestrator_rounds = 3`
       ).run();
     },
   },

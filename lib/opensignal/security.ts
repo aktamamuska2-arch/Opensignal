@@ -247,6 +247,9 @@ export function wrapUntrustedEvidence(payload: string, sourceLabel = 'external')
 export function redactSecrets(input: string): string {
   return input
     .replace(/gsk_[A-Za-z0-9_-]{8,}/g, '[REDACTED_GROQ_KEY]')
+    .replace(/tvly-[A-Za-z0-9_-]{8,}/g, '[REDACTED_TAVILY_KEY]')
+    .replace(/fc-[A-Za-z0-9_-]{8,}/g, '[REDACTED_FIRECRAWL_KEY]')
+    .replace(/AIza[A-Za-z0-9_-]{16,}/g, '[REDACTED_GEMINI_KEY]')
     .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_API_KEY]')
     .replace(/\bos1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED_SESSION_TOKEN]')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{10,}/gi, '$1[REDACTED_TOKEN]');

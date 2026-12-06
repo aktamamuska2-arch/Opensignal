@@ -19,7 +19,7 @@ const UpdateAgentConfigSchema = z.object({
   globalSettings: z
     .object({
       sharedKeyFallbackEnabled: z.boolean().optional(),
-      maxOrchestratorRounds: z.number().min(1).max(3).optional(),
+      maxOrchestratorRounds: z.number().min(1).max(6).optional(),
     })
     .optional(),
 });

@@ -60,6 +60,9 @@ function resolveTargetFromWorkflowNodes(
     gnews_search: ['acq_gnews'],
     gdelt_doc: ['acq_news'],
     groq_web_search: ['acq_groq_search'],
+    tavily_search: ['acq_tavily_search'],
+    firecrawl_keyless: ['acq_firecrawl'],
+    gemini_web_search: ['acq_gemini_search'],
     cloudflare_doh: ['acq_dns'],
     google_doh: ['acq_dns'],
     ctlogs_dev: ['acq_cert'],
@@ -202,11 +205,22 @@ function buildSiteSpecificMetadata(
     };
   }
 
-  if (connectorId === 'groq_web_search') {
+  if (
+    connectorId === 'groq_web_search' ||
+    connectorId === 'tavily_search' ||
+    connectorId === 'firecrawl_keyless' ||
+    connectorId === 'gemini_web_search'
+  ) {
+    const labelMap: Record<string, string> = {
+      groq_web_search: 'Penemuan Web Groq (Tier 2)',
+      tavily_search: 'Pencarian Web Tavily AI',
+      firecrawl_keyless: 'Firecrawl Keyless Search/Scrape',
+      gemini_web_search: 'Pencarian Web Gemini API (Jalan Terakhir)',
+    };
     return {
-      sourceName: 'Pencarian Web Terbuka',
-      targetUrl: `https://duckduckgo.com/?q=${q}`,
-      reason: `Penemuan web Tier 2 gagal atau dibatasi (${errorDetails || 'API tidak tersedia / rate limit'}).`,
+      sourceName: labelMap[connectorId] || 'Pencarian Web Terbuka',
+      targetUrl: sigInfo.url || `https://duckduckgo.com/?q=${q}`,
+      reason: `Eksekusi ${labelMap[connectorId] || connectorId} gagal atau dibatasi (${errorDetails || 'API tidak tersedia / rate limit'}).`,
       tips: [
         `Lakukan pencarian web manual menggunakan operator lanjutan seperti site:.go.id, site:.org, atau tanda kutip ganda "..." untuk menelusuri dokumen primer.`,
         `Unduh dan baca langsung laporan resmi (PDF/siaran pers) dari situs otoritas terkait untuk memverifikasi angka, tanggal, dan konteks penuh.`,

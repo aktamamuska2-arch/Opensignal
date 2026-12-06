@@ -156,7 +156,7 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
     if (gRow.cnt === 0) {
       this.db
         .prepare(
-          'INSERT INTO global_settings (id, shared_key_fallback_enabled, max_orchestrator_rounds) VALUES (1, 0, 3)'
+          'INSERT INTO global_settings (id, shared_key_fallback_enabled, max_orchestrator_rounds) VALUES (1, 0, 5)'
         )
         .run();
     }
@@ -921,11 +921,11 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       .prepare('SELECT * FROM global_settings WHERE id = 1')
       .get() as Record<string, unknown> | undefined;
     if (!row) {
-      return { sharedKeyFallbackEnabled: false, maxOrchestratorRounds: 3 };
+      return { sharedKeyFallbackEnabled: false, maxOrchestratorRounds: 5 };
     }
     return {
       sharedKeyFallbackEnabled: Boolean(row.shared_key_fallback_enabled),
-      maxOrchestratorRounds: Number(row.max_orchestrator_rounds) || 3,
+      maxOrchestratorRounds: Number(row.max_orchestrator_rounds) || 5,
     };
   }
 
@@ -1013,9 +1013,9 @@ export class SqliteInvestigationRepository implements InvestigationRepository {
       autonomy_mode: String(row.autonomy_mode) as InvestigationRunRecord['autonomy_mode'],
       status: String(row.status) as InvestigationRunRecord['status'],
       guardrails: safeJsonParse(String(row.guardrails_json), {
-        maxRounds: 3,
-        maxConnectorCalls: 15,
-        maxTokensBudget: 24000,
+        maxRounds: 5,
+        maxConnectorCalls: 24,
+        maxTokensBudget: 36000,
         maxParallelTasks: 4,
       }),
       current_round: Number(row.current_round),

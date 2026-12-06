@@ -110,7 +110,7 @@ function AuthenticatedWorkstation({
   const [globalSettings, setGlobalSettings] = useState<{
     sharedKeyFallbackEnabled: boolean;
     maxOrchestratorRounds: number;
-  }>({ sharedKeyFallbackEnabled: true, maxOrchestratorRounds: 3 });
+  }>({ sharedKeyFallbackEnabled: true, maxOrchestratorRounds: 5 });
   const [loadingBundle, setLoadingBundle] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 

@@ -21,9 +21,9 @@ export const ExecutionStateSchema = z.enum([
 export const AutonomyModeSchema = z.enum(['SUPERVISED', 'SEMI_AUTONOMOUS', 'AUTONOMOUS']);
 
 export const RunGuardrailsSchema = z.object({
-  maxRounds: z.number().int().min(1).max(6).default(3),
-  maxConnectorCalls: z.number().int().min(1).max(50).default(15),
-  maxTokensBudget: z.number().int().min(500).max(200_000).default(24_000),
+  maxRounds: z.number().int().min(1).max(6).default(5),
+  maxConnectorCalls: z.number().int().min(1).max(60).default(24),
+  maxTokensBudget: z.number().int().min(500).max(200_000).default(36_000),
   maxParallelTasks: z.number().int().min(1).max(8).default(4),
 });
 

@@ -194,6 +194,8 @@ export const AdaptiveStrategyDecisionSchema = z.object({
     ])
     .default('CONCLUDE'),
   should_continue: z.boolean().default(false),
+  crucial_new_information: z.boolean().default(false),
+  crucial_info_summary: z.string().default(''),
   adaptation_reason: z.string().default(''),
   proposed_branches: z
     .array(

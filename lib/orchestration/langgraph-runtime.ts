@@ -55,6 +55,8 @@ import { buildTaskIdempotencyKey, compileBlueprintStages } from './workflow-comp
 export interface RunTestOverrides {
   fetchFn?: typeof fetch;
   dnsLookupFn?: DnsLookupFn;
+  syntheticCrucialNewInfo?: boolean;
+  syntheticCrucialInfoSummary?: string;
   syntheticProposals?: Array<{
     connector_id: string;
     label: string;
@@ -1098,6 +1100,8 @@ async function buildAdaptiveBranchCandidates(params: {
   tokensUsed: number;
   explorationPhase: 'BROAD_OVERVIEW' | 'TARGETED_DEEP_DIVE' | 'QUESTION_SYNTHESIS';
   strategyMode: string;
+  crucialNewInformation: boolean;
+  crucialInfoSummary: string;
   adaptationReason: string;
   candidates: Array<{
     connector_id: string;
@@ -1117,6 +1121,12 @@ async function buildAdaptiveBranchCandidates(params: {
       tokensUsed: 0,
       explorationPhase: round <= 1 ? 'TARGETED_DEEP_DIVE' : 'QUESTION_SYNTHESIS',
       strategyMode: 'EXPAND_LEADS',
+      crucialNewInformation: Boolean(overrides.syntheticCrucialNewInfo),
+      crucialInfoSummary:
+        overrides.syntheticCrucialInfoSummary ||
+        (overrides.syntheticCrucialNewInfo
+          ? 'Temuan baru krusial terdeteksi pada evaluasi sintetis.'
+          : ''),
       adaptationReason: 'Menggunakan usulan cabang sintetis pengujian.',
       candidates: overrides.syntheticProposals.map((p) => ({
         ...p,
@@ -1135,6 +1145,8 @@ async function buildAdaptiveBranchCandidates(params: {
       tokensUsed: 0,
       explorationPhase: 'QUESTION_SYNTHESIS',
       strategyMode: 'CONCLUDE',
+      crucialNewInformation: false,
+      crucialInfoSummary: '',
       adaptationReason: 'Bundel investigasi tidak ditemukan.',
       candidates: [],
     };
@@ -1154,6 +1166,8 @@ async function buildAdaptiveBranchCandidates(params: {
     tokensUsed: evalRes.tokensUsed,
     explorationPhase: evalRes.explorationPhase,
     strategyMode: evalRes.strategyMode,
+    crucialNewInformation: evalRes.crucialNewInformation,
+    crucialInfoSummary: evalRes.crucialInfoSummary,
     adaptationReason: evalRes.adaptationReason,
     candidates: evalRes.shouldContinue ? evalRes.candidates : [],
   };
@@ -1291,7 +1305,7 @@ function buildCompiledGraph() {
         const explorationPhase =
           state.currentRound <= 1
             ? 'BROAD_OVERVIEW'
-            : state.currentRound === 2
+            : state.currentRound <= 3
               ? 'TARGETED_DEEP_DIVE'
               : 'QUESTION_SYNTHESIS';
         emitRunEvent({
@@ -1493,16 +1507,21 @@ function buildCompiledGraph() {
       }
 
       // End of current round's stages: evaluate adaptive branching if budget allows
-      const budget = evaluateRunBudget({
+      const nextRoundCandidate = state.currentRound + 1;
+      const isPotentialForcedRoundSix =
+        nextRoundCandidate === 6 && state.guardrails.maxRounds === 5;
+
+      const preBudget = evaluateRunBudget({
         guardrails: state.guardrails,
-        currentRound: state.currentRound + 1,
+        currentRound: nextRoundCandidate,
         connectorCallsUsed: state.connectorCallsUsed,
         tokensUsed: state.tokensUsed,
+        hasCrucialNewInformation: isPotentialForcedRoundSix,
       });
 
-      if (!budget.allowed || state.adaptiveEvaluatedRound >= state.currentRound) {
+      if (!preBudget.allowed || state.adaptiveEvaluatedRound >= state.currentRound) {
         return {
-          terminatedReason: budget.allowed ? 'ALL_STAGES_DONE' : budget.reason || 'BUDGET_LIMIT',
+          terminatedReason: preBudget.allowed ? 'ALL_STAGES_DONE' : preBudget.reason || 'BUDGET_LIMIT',
           finalStatus: 'COMPLETED' as const,
           pendingApprovalProposals: [],
         };
@@ -1515,6 +1534,44 @@ function buildCompiledGraph() {
         stages: state.stages,
         round: state.currentRound,
       });
+
+      if (isPotentialForcedRoundSix) {
+        const finalRoundSixBudget = evaluateRunBudget({
+          guardrails: state.guardrails,
+          currentRound: 6,
+          connectorCallsUsed: state.connectorCallsUsed,
+          tokensUsed: state.tokensUsed,
+          hasCrucialNewInformation: evalResult.crucialNewInformation,
+        });
+        if (!finalRoundSixBudget.allowed) {
+          recordRunLog(
+            state.investigationId,
+            state.runId,
+            'SUCCESS',
+            'Batas Putaran 5 Tercapai',
+            finalRoundSixBudget.reason ||
+              'Tidak ada informasi baru yang krusial pada putaran ke-5; investigasi diselesaikan.'
+          );
+          return {
+            terminatedReason: finalRoundSixBudget.reason || 'MAX_ROUNDS_5_REACHED',
+            finalStatus: 'COMPLETED' as const,
+            adaptiveEvaluatedRound: state.currentRound,
+            pendingApprovalProposals: [],
+            queuedAutoBranchNodes: [],
+            tokensUsed: evalResult.tokensUsed,
+          };
+        }
+        if (evalResult.candidates.length > 0) {
+          recordRunLog(
+            state.investigationId,
+            state.runId,
+            'WARN',
+            'Putaran ke-6 Terpaksa (Temuan Baru Krusial)',
+            evalResult.crucialInfoSummary ||
+              'Informasi baru yang krusial ditemukan pada putaran ke-5; mengaktifkan putaran ke-6 untuk verifikasi final.'
+          );
+        }
+      }
 
       recordRunLog(
         state.investigationId,
@@ -1841,7 +1898,10 @@ export async function startLangGraphRun(params: {
 
   const runId = params.runId || `run-${crypto.randomUUID().slice(0, 12)}`;
   const threadId = `thread-${runId}`;
-  const guardrails = normalizeGuardrails(params.guardrails);
+  const guardrails = normalizeGuardrails({
+    ...params.guardrails,
+    maxRounds: params.guardrails?.maxRounds ?? repo.getGlobalSettings().maxOrchestratorRounds,
+  });
   const autonomyMode: AutonomyMode = params.autonomyMode ?? 'SEMI_AUTONOMOUS';
   const now = new Date().toISOString();
 
@@ -1909,7 +1969,7 @@ export async function startLangGraphRun(params: {
       },
       {
         configurable: { thread_id: threadId, checkpoint_ns: '' },
-        recursionLimit: 60,
+        recursionLimit: 120,
       }
     );
 
@@ -1975,7 +2035,7 @@ export async function resumeLangGraphRun(params: {
     }),
     {
       configurable: { thread_id: run.thread_id, checkpoint_ns: '' },
-      recursionLimit: 60,
+      recursionLimit: 120,
     }
   );
 

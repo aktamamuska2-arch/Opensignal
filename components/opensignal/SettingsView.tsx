@@ -221,19 +221,19 @@ export function SettingsView({
                 htmlFor="max-rounds"
                 className="block text-xs font-semibold text-slate-200"
               >
-                Batas maksimal putaran analisis celah (1–3)
+                Batas maksimal putaran analisis celah (1–5 normal, maks 6 darurat)
               </label>
               <input
                 id="max-rounds"
                 type="number"
                 min={1}
-                max={3}
+                max={6}
                 value={maxRounds}
-                onChange={(e) => setMaxRounds(Math.min(3, Math.max(1, Number(e.target.value))))}
+                onChange={(e) => setMaxRounds(Math.min(6, Math.max(1, Number(e.target.value))))}
                 className="w-24 bg-[#141D28] border border-slate-800 rounded-md px-2.5 py-1 text-xs font-mono tabular-nums text-slate-100"
               />
               <p className="text-xs text-slate-400">
-                Membatasi iterasi ulang antara Auditor dan Recon.
+                Batas standar 5 putaran; putaran ke-6 hanya aktif saat terpaksa ada temuan baru yang krusial.
               </p>
             </div>
           </div>

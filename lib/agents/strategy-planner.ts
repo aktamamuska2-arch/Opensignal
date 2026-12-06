@@ -1,5 +1,7 @@
 import { invokeGroqStructuredAgent } from './groq-client';
 import { resolveGroqSearchApiKey } from './groq-web-search';
+import { resolveTavilyApiKey } from './tavily-search';
+import { isGeminiApiKeyConfigured } from './gemini-search';
 import {
   buildAdaptiveStrategySystemPrompt,
   buildDynamicPlannerSystemPrompt,
@@ -42,6 +44,9 @@ export const CONNECTOR_TO_NODE_TYPE: Record<string, string> = {
   stackexchange_api: 'acq_vuln',
   public_url_fetch: 'acq_url',
   groq_web_search: 'acq_groq_search',
+  tavily_search: 'acq_tavily_search',
+  firecrawl_keyless: 'acq_firecrawl',
+  gemini_web_search: 'acq_gemini_search',
 };
 
 const CONNECTOR_ALIASES: Record<string, string> = {
@@ -68,6 +73,10 @@ const CONNECTOR_ALIASES: Record<string, string> = {
   groq_search: 'groq_web_search',
   groq_browser: 'groq_web_search',
   browser_search: 'groq_web_search',
+  tavily: 'tavily_search',
+  firecrawl: 'firecrawl_keyless',
+  gemini: 'gemini_web_search',
+  gemini_search: 'gemini_web_search',
 };
 
 export interface SelectedConnectorPlanItem {
@@ -113,6 +122,8 @@ export interface AdaptiveStrategyEvaluationResult {
     | 'PIVOT_SOURCE'
     | 'CONCLUDE';
   shouldContinue: boolean;
+  crucialNewInformation: boolean;
+  crucialInfoSummary: string;
   adaptationReason: string;
   candidates: AdaptiveBranchCandidate[];
 }
@@ -207,6 +218,31 @@ export function sanitizeConnectorParams(
     clean.query = q;
     clean.language = String(clean.language || (looksIndonesian ? 'id' : 'en')).toLowerCase();
     if (clean.focus) clean.focus = String(clean.focus).trim();
+  } else if (connectorId === 'tavily_search') {
+    clean.query = String(clean.query || defaultQuery).trim();
+    clean.topic =
+      clean.topic === 'news' || clean.topic === 'finance' ? clean.topic : 'general';
+    clean.searchDepth = clean.searchDepth === 'advanced' ? 'advanced' : 'basic';
+    clean.maxResults = Math.min(12, Math.max(1, Number(clean.maxResults || 7) || 7));
+  } else if (connectorId === 'firecrawl_keyless') {
+    if (clean.mode === 'scrape' || (clean.url && !clean.query)) {
+      const rawUrl = String(clean.url || fallbackHints.url || `https://${defaultDomain}`).trim();
+      clean.url = rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`;
+      clean.mode = 'scrape';
+    } else {
+      clean.query = String(clean.query || defaultQuery).trim();
+      clean.mode = 'search';
+      clean.limit = Math.min(8, Math.max(1, Number(clean.limit || 5) || 5));
+    }
+  } else if (connectorId === 'gemini_web_search') {
+    const q = String(clean.query || defaultQuery).trim();
+    const looksIndonesian =
+      /\b(dan|atau|untuk|terhadap|keamanan|kebocoran|serangan|indonesia|jakarta|pemerintah|perusahaan|terbaru|berita|isu)\b/i.test(
+        q
+      );
+    clean.query = q;
+    clean.language = String(clean.language || (looksIndonesian ? 'id' : 'en')).toLowerCase();
+    if (clean.focus) clean.focus = String(clean.focus).trim();
   }
 
   return clean;
@@ -239,7 +275,23 @@ export function isConnectorAllowedByConstraints(
     /tanpa\s+pencarian\s+web|no\s+web\s+search|tanpa\s+groq\s+search|no\s+groq\s+search|tanpa\s+browser_search/.test(
       joined
     );
-  if (noWebSearch && connectorId === 'groq_web_search') {
+  if (
+    noWebSearch &&
+    (connectorId === 'groq_web_search' ||
+      connectorId === 'tavily_search' ||
+      connectorId === 'firecrawl_keyless' ||
+      connectorId === 'gemini_web_search')
+  ) {
+    return false;
+  }
+
+  if (/tanpa\s+tavily|no\s+tavily/.test(joined) && connectorId === 'tavily_search') {
+    return false;
+  }
+  if (/tanpa\s+firecrawl|no\s+firecrawl/.test(joined) && connectorId === 'firecrawl_keyless') {
+    return false;
+  }
+  if (/tanpa\s+gemini|no\s+gemini/.test(joined) && connectorId === 'gemini_web_search') {
     return false;
   }
 
@@ -407,6 +459,17 @@ function buildFallbackConnectorList(
         objective
       );
     list.push(
+      {
+        connector_id: 'tavily_search',
+        label: 'Tavily AI Web Search',
+        rationale: `Mengumpulkan sumber web berakurasi tinggi via Tavily Search (${resolveTavilyApiKey() ? 'API key' : 'keyless'}).`,
+        params: {
+          query: q,
+          topic: 'general',
+          searchDepth: 'basic',
+          maxResults: 7,
+        },
+      },
       {
         connector_id: 'gnews_search',
         label: 'Google News (GNews)',
@@ -839,8 +902,10 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     round <= 1 ? 'TARGETED_DEEP_DIVE' : 'QUESTION_SYNTHESIS';
   const explorationGuidance =
     round <= 1
-      ? 'TAHAP CORONG 2 (MULAI SPESIFIK): Putaran 1 gambaran umum lintas variabel telah selesai. Persempit fokus ke korelasi antar variabel, artikel primer penting (public_url_fetch), atau entitas kunci.'
-      : 'TAHAP CORONG 3 (SPESIFIK KE PERTANYAAN PENGGUNA): Fokuskan cabang HANYA untuk menjawab pertanyaan/objektif inti pengguna dan menutup celah/kontradiksi Auditor; jika memadai, pilih CONCLUDE.';
+      ? 'TAHAP CORONG 2 (MULAI SPESIFIK): Putaran 1 gambaran umum lintas variabel telah selesai. Persempit fokus ke korelasi antar variabel, artikel primer penting (public_url_fetch / firecrawl_keyless), atau entitas kunci.'
+      : round < 5
+        ? `TAHAP CORONG LANJUTAN (PUTARAN ${round} -> ${round + 1}): Fokuskan cabang untuk menjawab objektif inti pengguna, menutup celah Auditor, atau mengganti sumber gagal. Gunakan gemini_web_search HANYA sebagai jalan terakhir apabila pencarian primer/kedua gagal atau masih buntu.`
+        : 'EVALUASI PUTARAN KE-5 (BATAS NORMAL): Batas standar 5 putaran telah tercapai. Pilih CONCLUDE (should_continue = false, crucial_new_information = false) KECUALI ditemukan informasi baru yang SANGAT KRUSIAL & baru diketahui pada putaran ini sehingga terpaksa membutuhkan Putaran ke-6 untuk verifikasi final (set crucial_new_information = true + crucial_info_summary).';
 
   const hints = extractTargetHintsFromText(
     `${bundle.investigation.objective}\n${nonDemoEntities.map((e) => e.canonical_value).join(' ')}`
@@ -874,12 +939,15 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
 
   const userPayload = JSON.stringify({
     round,
+    max_standard_rounds: 5,
+    conditional_round_6_rule:
+      'Putaran ke-6 hanya diizinkan secara terpaksa apabila di putaran ke-5 ditemukan informasi baru yang sangat krusial dan sangat informatif.',
     exploration_phase_target: defaultPhase,
     exploration_phase_guidance: explorationGuidance,
     objective: bundle.investigation.objective,
     constraints,
     already_executed_or_proposed: executedSummary,
-    connector_runs_summary: bundle.connectorRuns.slice(0, 12).map((cr) => ({
+    connector_runs_summary: bundle.connectorRuns.slice(0, 14).map((cr) => ({
       connector_id: cr.connector_id,
       status: cr.execution_status,
       documents_count: cr.collection_count,
@@ -940,19 +1008,30 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
       });
     }
 
+    const crucialNewInfo = Boolean(decision.crucial_new_information);
+    const crucialSummary = decision.crucial_info_summary?.trim() || '';
+    const allowContinue =
+      round >= 6
+        ? false
+        : round === 5
+          ? decision.should_continue && crucialNewInfo && validCandidates.length > 0
+          : decision.should_continue && validCandidates.length > 0;
+
     return {
       usedAI: true,
       model: groqRes.model,
       tokensUsed: groqRes.tokenUsage.total_tokens,
       explorationPhase: decision.exploration_phase || defaultPhase,
-      strategyMode: decision.strategy_mode,
-      shouldContinue: decision.should_continue && validCandidates.length > 0,
+      strategyMode: allowContinue ? decision.strategy_mode : 'CONCLUDE',
+      shouldContinue: allowContinue,
+      crucialNewInformation: crucialNewInfo,
+      crucialInfoSummary: crucialSummary,
       adaptationReason:
         decision.adaptation_reason?.trim() ||
-        (validCandidates.length > 0
+        (allowContinue && validCandidates.length > 0
           ? `AI mengusulkan ${validCandidates.length} cabang lanjutan (${decision.exploration_phase || defaultPhase} · ${decision.strategy_mode}).`
           : 'AI menyatakan bukti putaran ini telah cukup menjawab objektif.'),
-      candidates: validCandidates.slice(0, 3),
+      candidates: allowContinue ? validCandidates.slice(0, 3) : [],
     };
   }
 
@@ -967,11 +1046,35 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     fallbackCandidates.push(cand);
   };
 
-  // 1. Pivot if any connector failed or rate limited (Tier 1 -> GNews -> Tier 2 Groq Web Search)
+  if (round >= 6) {
+    return {
+      usedAI: false,
+      model: groqRes.model,
+      tokensUsed: groqRes.tokenUsage.total_tokens,
+      explorationPhase: 'QUESTION_SYNTHESIS',
+      strategyMode: 'CONCLUDE',
+      shouldContinue: false,
+      crucialNewInformation: false,
+      crucialInfoSummary: '',
+      adaptationReason: 'Batas maksimal absolut 6 putaran tercapai; mengakhiri investigasi.',
+      candidates: [],
+    };
+  }
+
   const hasGroqKey = Boolean(resolveGroqSearchApiKey());
+  const hasGeminiKey = isGeminiApiKeyConfigured();
   const failedRun = bundle.connectorRuns.find(
     (cr) => cr.execution_status === 'FAILED' || cr.execution_status === 'RATE_LIMITED'
   );
+  const failedSearchRuns = bundle.connectorRuns.filter(
+    (cr) =>
+      (cr.execution_status === 'FAILED' || cr.execution_status === 'RATE_LIMITED') &&
+      ['gdelt_doc', 'gnews_search', 'tavily_search', 'firecrawl_keyless', 'groq_web_search'].includes(
+        cr.connector_id
+      )
+  );
+
+  // 1. Escalation chain: GDELT/GNews -> Tavily Search -> Firecrawl Keyless -> Groq Web Search -> Gemini (Last Resort)
   if (failedRun) {
     if (failedRun.connector_id === 'google_doh' && fallbackHints.domain) {
       tryAdd({
@@ -982,12 +1085,29 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
         action_type: 'ADD_CONNECTOR_TASK',
         isNewTarget: false,
       });
-    } else if (failedRun.connector_id === 'gdelt_doc') {
+    } else if (failedRun.connector_id === 'gdelt_doc' || failedRun.connector_id === 'gnews_search') {
       tryAdd({
-        connector_id: 'gnews_search',
-        label: 'Google News Alternatif',
-        rationale: 'Beralih ke Google News (GNews RSS) karena GDELT mengalami batas laju/kegagalan.',
-        params: sanitizeConnectorParams('gnews_search', { query: fallbackHints.query }, fallbackHints),
+        connector_id: 'tavily_search',
+        label: 'Eskalasi Tavily Search',
+        rationale: `Beralih ke Tavily Search karena ${failedRun.connector_id} mengalami kegagalan/pembatasan.`,
+        params: sanitizeConnectorParams('tavily_search', { query: fallbackHints.query }, fallbackHints),
+        action_type: 'FOLLOWUP_QUERY',
+        isNewTarget: false,
+      });
+      tryAdd({
+        connector_id: 'firecrawl_keyless',
+        label: 'Pencarian Firecrawl Keyless',
+        rationale: 'Menambah cakupan penemuan web melalui Firecrawl Keyless v2.',
+        params: sanitizeConnectorParams('firecrawl_keyless', { query: fallbackHints.query }, fallbackHints),
+        action_type: 'FOLLOWUP_QUERY',
+        isNewTarget: false,
+      });
+    } else if (failedRun.connector_id === 'tavily_search') {
+      tryAdd({
+        connector_id: 'firecrawl_keyless',
+        label: 'Fallback Firecrawl Keyless',
+        rationale: 'Beralih ke Firecrawl Keyless v2 karena Tavily Search gagal/terbatas.',
+        params: sanitizeConnectorParams('firecrawl_keyless', { query: fallbackHints.query }, fallbackHints),
         action_type: 'FOLLOWUP_QUERY',
         isNewTarget: false,
       });
@@ -995,41 +1115,92 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
         tryAdd({
           connector_id: 'groq_web_search',
           label: 'Penemuan Web Tier 2 (Groq)',
-          rationale: 'Eskalasi Tier 2 ke Groq browser_search untuk melengkapi cakupan berita/web.',
+          rationale: 'Eskalasi ke Groq browser_search setelah pencarian primer gagal.',
           params: sanitizeConnectorParams('groq_web_search', { query: fallbackHints.query }, fallbackHints),
           action_type: 'FOLLOWUP_QUERY',
           isNewTarget: false,
         });
       }
-    } else if (failedRun.connector_id === 'gnews_search' && hasGroqKey) {
+    }
+  }
+
+  // 1a. Funnel Round 1 -> Round 2: drill into primary article URL if discovered & passive-safe
+  if (round <= 1 && fallbackCandidates.length < 2) {
+    const articleDoc = bundle.documents.find(
+      (d) =>
+        !d.is_demo &&
+        d.canonical_url.startsWith('http') &&
+        !d.canonical_url.includes('news.google.com/rss/articles/') &&
+        !d.canonical_url.includes('dns.google/') &&
+        !d.canonical_url.includes('api.gdeltproject.org/')
+    );
+    if (articleDoc) {
       tryAdd({
-        connector_id: 'groq_web_search',
-        label: 'Eskalasi Groq Web Search',
-        rationale: 'Beralih ke penemuan web Tier 2 (Groq browser_search) karena Google News RSS gagal.',
-        params: sanitizeConnectorParams('groq_web_search', { query: fallbackHints.query }, fallbackHints),
-        action_type: 'FOLLOWUP_QUERY',
-        isNewTarget: false,
+        connector_id: 'public_url_fetch',
+        label: `Telaah Artikel Primer (${articleDoc.source_name.slice(0, 24)})`,
+        rationale: `Tahap 2 Corong: memperdalam isi artikel primer "${articleDoc.title.slice(0, 60)}" dari hasil eksplorasi umum.`,
+        params: sanitizeConnectorParams('public_url_fetch', { url: articleDoc.canonical_url }, fallbackHints),
+        action_type: 'ADD_CONNECTOR_TASK',
+        isNewTarget: true,
       });
     }
   }
 
-  // 1b. Tier 1 -> Tier 2 escalation when evidence volume is still sparse
-  if (nonDemoEvidence.length < 2 && hasGroqKey) {
+  // 1b. Escalate when evidence volume is still sparse (< 2 docs)
+  if (nonDemoEvidence.length < 2 && fallbackCandidates.length < 2) {
     tryAdd({
-      connector_id: 'groq_web_search',
-      label: 'Penemuan Web Tier 2 (Groq)',
-      rationale: 'Bukti dari sumber Tier 1 masih minim (<2); eskalasi ke Groq browser_search.',
+      connector_id: 'tavily_search',
+      label: 'Pencarian Web Tavily',
+      rationale: 'Bukti awal masih minim (<2); jalankan Tavily Search terfokus.',
       params: sanitizeConnectorParams(
-        'groq_web_search',
+        'tavily_search',
         { query: bundle.investigation.objective.slice(0, 140) },
         fallbackHints
       ),
       action_type: 'FOLLOWUP_QUERY',
       isNewTarget: false,
     });
+    if (fallbackCandidates.length < 2) {
+      tryAdd({
+        connector_id: 'firecrawl_keyless',
+        label: 'Pencarian Firecrawl Keyless',
+        rationale: 'Eskalasi tanpa kunci ke Firecrawl Keyless untuk memperkaya sumber web.',
+        params: sanitizeConnectorParams(
+          'firecrawl_keyless',
+          { query: bundle.investigation.objective.slice(0, 140) },
+          fallbackHints
+        ),
+        action_type: 'FOLLOWUP_QUERY',
+        isNewTarget: false,
+      });
+    }
+    if (hasGroqKey && fallbackCandidates.length < 2) {
+      tryAdd({
+        connector_id: 'groq_web_search',
+        label: 'Penemuan Web Tier 2 (Groq)',
+        rationale: 'Bukti masih minim; eskalasi Tier 2 ke Groq browser_search.',
+        params: sanitizeConnectorParams(
+          'groq_web_search',
+          { query: bundle.investigation.objective.slice(0, 140) },
+          fallbackHints
+        ),
+        action_type: 'FOLLOWUP_QUERY',
+        isNewTarget: false,
+      });
+    }
   }
 
   // 2. Follow up Auditor recommendations
+  const contradictions = Array.isArray(latestAuditor?.output_json?.contradictions)
+    ? (latestAuditor!.output_json!.contradictions as unknown[]).filter(
+        (x): x is string => typeof x === 'string' && x.trim().length > 2
+      )
+    : [];
+  const missingEvidence = Array.isArray(latestAuditor?.output_json?.missing_evidence)
+    ? (latestAuditor!.output_json!.missing_evidence as unknown[]).filter(
+        (x): x is string => typeof x === 'string' && x.trim().length > 2
+      )
+    : [];
   const followups = Array.isArray(latestAuditor?.output_json?.recommended_followup)
     ? (latestAuditor!.output_json!.recommended_followup as unknown[]).filter(
         (x): x is string => typeof x === 'string' && x.trim().length > 2
@@ -1038,7 +1209,7 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
 
   for (const q of followups.slice(0, 2)) {
     const looksLikeDomain = /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(q.trim());
-    const connId = looksLikeDomain ? 'public_rdap' : 'gnews_search';
+    const connId = looksLikeDomain ? 'public_rdap' : 'tavily_search';
     const p = sanitizeConnectorParams(
       connId,
       looksLikeDomain ? { target: q.trim() } : { query: q.trim(), maxResults: 6 },
@@ -1046,7 +1217,7 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     );
     tryAdd({
       connector_id: connId,
-      label: looksLikeDomain ? `RDAP Tindak Lanjut (${q.trim()})` : 'Google News Tindak Lanjut',
+      label: looksLikeDomain ? `RDAP Tindak Lanjut (${q.trim()})` : 'Tavily Tindak Lanjut Auditor',
       rationale: `Menindaklanjuti celah bukti dari Auditor: ${q.trim()}`,
       params: p,
       action_type: 'FOLLOWUP_QUERY',
@@ -1054,7 +1225,7 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     });
   }
 
-  // 3. Entity enrichment (IP -> ipctl_bgp, Domain -> ctlogs_dev, Package -> osv_api)
+  // 3. Entity enrichment (IP -> ipctl_bgp, Domain -> ctlogs_dev)
   for (const ent of nonDemoEntities) {
     if (fallbackCandidates.length >= 2) break;
     if (ent.entity_type === 'IP_ADDRESS') {
@@ -1078,37 +1249,24 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     }
   }
 
-  // 4. Funnel Round 1 -> Round 2: drill into primary article URL if discovered & passive-safe
-  if (round <= 1 && fallbackCandidates.length < 2) {
-    const articleDoc = bundle.documents.find(
-      (d) =>
-        !d.is_demo &&
-        d.canonical_url.startsWith('http') &&
-        !d.canonical_url.includes('news.google.com/rss/articles/') &&
-        !d.canonical_url.includes('dns.google/') &&
-        !d.canonical_url.includes('api.gdeltproject.org/')
-    );
-    if (articleDoc) {
-      tryAdd({
-        connector_id: 'public_url_fetch',
-        label: `Telaah Artikel Primer (${articleDoc.source_name.slice(0, 24)})`,
-        rationale: `Tahap 2 Corong: memperdalam isi artikel primer "${articleDoc.title.slice(0, 60)}" dari hasil eksplorasi umum.`,
-        params: sanitizeConnectorParams('public_url_fetch', { url: articleDoc.canonical_url }, fallbackHints),
-        action_type: 'ADD_CONNECTOR_TASK',
-        isNewTarget: true,
-      });
-    }
-  }
+  // 4. Last Resort (Jalan Terakhir): Gemini API Search ONLY if prior search tools failed/exhausted or round >= 2 still lacks evidence
+  const priorSearchesTriedOrFailed =
+    failedSearchRuns.length >= 1 ||
+    (round >= 2 && nonDemoEvidence.length < 2) ||
+    (round >= 3 && missingEvidence.length > 0 && fallbackCandidates.length === 0);
 
-  // 5. Funnel Round 2+ -> Question Synthesis: direct objective search if gaps remain
-  if (round >= 2 && fallbackCandidates.length === 0 && hasGroqKey) {
+  if (priorSearchesTriedOrFailed && fallbackCandidates.length === 0 && hasGeminiKey) {
     tryAdd({
-      connector_id: 'groq_web_search',
-      label: 'Sintesis Jawaban Spesifik (Web)',
-      rationale: 'Tahap 3 Corong: memfokuskan penelusuran langsung untuk menjawab inti pertanyaan pengguna.',
+      connector_id: 'gemini_web_search',
+      label: 'Pencarian Jalan Terakhir (Gemini Search)',
+      rationale:
+        'Jalan terakhir: pencarian primer/kedua gagal atau menyisakan celah bukti krusial; gunakan Google Search grounding via Gemini API.',
       params: sanitizeConnectorParams(
-        'groq_web_search',
-        { query: bundle.investigation.objective.slice(0, 140) },
+        'gemini_web_search',
+        {
+          query: bundle.investigation.objective.slice(0, 140),
+          focus: missingEvidence[0] || contradictions[0] || '',
+        },
         fallbackHints
       ),
       action_type: 'FOLLOWUP_QUERY',
@@ -1116,17 +1274,35 @@ export async function evaluateAdaptiveStrategyWithAI(params: {
     });
   }
 
+  // Gate Round 5 -> Round 6 strictly on crucial new information
+  const hasCrucialSignal =
+    round === 5 &&
+    fallbackCandidates.length > 0 &&
+    (contradictions.length > 0 || (nonDemoEntities.length > 0 && missingEvidence.length > 0));
+  const crucialSummary = hasCrucialSignal
+    ? contradictions[0] || missingEvidence[0] || 'Temuan entitas/kontradiksi baru yang krusial terdeteksi di putaran ke-5.'
+    : '';
+  const allowDeterministicContinue =
+    round === 5 ? hasCrucialSignal : fallbackCandidates.length > 0;
+
   return {
     usedAI: false,
     model: groqRes.model,
     tokensUsed: groqRes.tokenUsage.total_tokens,
     explorationPhase: defaultPhase,
-    strategyMode: failedRun ? 'PIVOT_SOURCE' : fallbackCandidates.length > 0 ? 'EXPAND_LEADS' : 'CONCLUDE',
-    shouldContinue: fallbackCandidates.length > 0,
-    adaptationReason:
-      fallbackCandidates.length > 0
-        ? `Strategi corong deterministik (${defaultPhase}) mengusulkan ${fallbackCandidates.length} cabang berdasarkan temuan.`
-        : 'Tidak ada cabang tambahan yang perlu dijalankan.',
-    candidates: fallbackCandidates.slice(0, 2),
+    strategyMode: !allowDeterministicContinue
+      ? 'CONCLUDE'
+      : failedRun
+        ? 'PIVOT_SOURCE'
+        : 'EXPAND_LEADS',
+    shouldContinue: allowDeterministicContinue,
+    crucialNewInformation: hasCrucialSignal,
+    crucialInfoSummary: crucialSummary,
+    adaptationReason: !allowDeterministicContinue
+      ? round === 5
+        ? 'Batas normal 5 putaran tercapai dan tidak ada informasi baru krusial untuk putaran ke-6.'
+        : 'Tidak ada cabang tambahan yang perlu dijalankan.'
+      : `Strategi corong deterministik (${defaultPhase}) mengusulkan ${fallbackCandidates.length} cabang berdasarkan temuan.`,
+    candidates: allowDeterministicContinue ? fallbackCandidates.slice(0, 2) : [],
   };
 }

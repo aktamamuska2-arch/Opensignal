@@ -9,6 +9,19 @@ import {
 } from './gnews';
 import { resolveGroqSearchApiKey, runGroqBrowserSearch } from '@/lib/agents/groq-web-search';
 import {
+  resolveTavilyApiKey,
+  runTavilyExtract,
+  runTavilySearch,
+} from '@/lib/agents/tavily-search';
+import {
+  runFirecrawlKeylessScrape,
+  runFirecrawlKeylessSearch,
+} from '@/lib/agents/firecrawl-keyless';
+import {
+  isGeminiApiKeyConfigured,
+  runGeminiLastResortSearch,
+} from '@/lib/agents/gemini-search';
+import {
   isPrivateOrLocalIp,
   sanitizeExternalText,
   sha256Hash,
@@ -36,6 +49,7 @@ export interface ConnectorExecutionInput {
   budgetTracker?: { used: number; max: number };
   dnsLookupFn?: DnsLookupFn;
   fetchFn?: typeof fetch;
+  geminiGenerateFn?: Parameters<typeof runGeminiLastResortSearch>[0]['generateContentFn'];
 }
 
 export interface ConnectorExecutionResult {
@@ -570,6 +584,12 @@ export async function testConnectorHealth(
       probeUrl = 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en';
     else if (connector.id === 'groq_web_search')
       probeUrl = 'https://api.groq.com/openai/v1/models/openai%2Fgpt-oss-120b';
+    else if (connector.id === 'tavily_search')
+      probeUrl = 'https://api.tavily.com/search';
+    else if (connector.id === 'firecrawl_keyless')
+      probeUrl = 'https://api.firecrawl.dev/v2/search';
+    else if (connector.id === 'gemini_web_search')
+      probeUrl = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen';
     else if (connector.id === 'stackexchange_api') probeUrl = 'https://api.stackexchange.com/2.3/info?site=stackoverflow';
 
     const init: RequestInit = {};
@@ -587,6 +607,31 @@ export async function testConnectorHealth(
         };
       }
       init.headers = { Authorization: `Bearer ${groqKey}` };
+    } else if (connector.id === 'tavily_search') {
+      const tavilyKey = resolveTavilyApiKey();
+      init.method = 'POST';
+      init.headers = tavilyKey
+        ? { 'Content-Type': 'application/json', Authorization: `Bearer ${tavilyKey}` }
+        : { 'Content-Type': 'application/json', 'X-Tavily-Access-Mode': 'keyless' };
+      init.body = JSON.stringify({ query: 'OSINT security check', max_results: 1 });
+    } else if (connector.id === 'firecrawl_keyless') {
+      init.method = 'POST';
+      init.headers = { 'Content-Type': 'application/json' };
+      init.body = JSON.stringify({ query: 'example.org', limit: 1 });
+    } else if (connector.id === 'gemini_web_search') {
+      if (!isGeminiApiKeyConfigured()) {
+        return {
+          connectorId,
+          ok: false,
+          status: 'FAILED',
+          latencyMs: 0,
+          message: 'GEMINI_API_KEY belum tersedia di environment server untuk pencarian jalan terakhir.',
+        };
+      }
+      init.headers = {
+        'x-goog-api-key': process.env.GEMINI_API_KEY!.trim(),
+        'User-Agent': 'aistudio-build',
+      };
     } else if (connector.id === 'osv_api') {
       init.method = 'POST';
       init.headers = { 'Content-Type': 'application/json' };
@@ -798,7 +843,11 @@ export async function executeConnector(
     // Hard ceiling so a slow/unreachable provider never leaves the request hanging.
     deadline:
       started +
-      (connector.id === 'gdelt_doc' || connector.id === 'groq_web_search'
+      (connector.id === 'gdelt_doc' ||
+      connector.id === 'groq_web_search' ||
+      connector.id === 'tavily_search' ||
+      connector.id === 'firecrawl_keyless' ||
+      connector.id === 'gemini_web_search'
         ? 34_000
         : connector.id === 'gnews_search'
           ? 24_000
@@ -1286,36 +1335,122 @@ export async function executeConnector(
       summary = `${docs.length} diskusi teknis StackOverflow diambil.`;
     } else if (connector.id === 'public_url_fetch') {
       const targetUrl = String(input.params.url || 'https://example.org').trim();
-      const res = await fetchWithPolicy(connector, targetUrl, {}, 2, policyOpts);
-      if (res.status >= 400) throw new Error(`Host publik merespons HTTP ${res.status}.`);
-      const isHtml = /html/i.test(res.contentType) || /<html|<article|<body/i.test(res.text.slice(0, 600));
-      if (isHtml) {
-        const extracted = extractArticleFromHtml(res.text, targetUrl);
-        docs.push(
-          makeDoc({
-            investigationId: input.investigationId,
-            connector,
-            title: extracted.title,
-            url: targetUrl,
-            publishedAt: extracted.publishedAt,
-            excerpt: extracted.text || stripHtmlTags(res.text).slice(0, 2800),
-            httpStatus: res.status,
-          })
-        );
-      } else {
-        docs.push(
-          makeDoc({
-            investigationId: input.investigationId,
-            connector,
-            title: targetUrl,
-            url: targetUrl,
-            publishedAt: null,
-            excerpt: res.text.slice(0, 2800),
-            httpStatus: res.status,
-          })
-        );
+      let directRes: { status: number; text: string; contentType: string } | null = null;
+      let directError: Error | null = null;
+
+      try {
+        directRes = await fetchWithPolicy(connector, targetUrl, {}, 2, policyOpts);
+      } catch (err) {
+        directError = err instanceof Error ? err : new Error('Gagal mengambil URL publik.');
+        const errMsg = directError.message;
+        if (
+          input.fetchFn ||
+          input.abortSignal?.aborted ||
+          /SSRF|privat|lokal|fail-closed|diblokir|batas aman|AbortSignal|URL tidak valid|Protokol|Kredensial dalam URL/i.test(
+            errMsg
+          )
+        ) {
+          throw directError;
+        }
       }
-      summary = `Ekstraksi artikel/dokumen publik selesai dari ${targetUrl}.`;
+
+      let extractedTitle = targetUrl;
+      let extractedPublishedAt: string | null = null;
+      let extractedExcerpt = '';
+      let effectiveStatus = directRes?.status ?? 200;
+      let needsEscalation = false;
+
+      if (directError) {
+        needsEscalation = true;
+      } else if (directRes) {
+        if (directRes.status >= 400) {
+          needsEscalation = true;
+        } else {
+          const isHtml =
+            /html/i.test(directRes.contentType) ||
+            /<html|<article|<body/i.test(directRes.text.slice(0, 600));
+          if (isHtml) {
+            const extracted = extractArticleFromHtml(directRes.text, targetUrl);
+            extractedTitle = extracted.title;
+            extractedPublishedAt = extracted.publishedAt;
+            extractedExcerpt = extracted.text || stripHtmlTags(directRes.text).slice(0, 2800);
+          } else {
+            extractedExcerpt = directRes.text.slice(0, 2800);
+          }
+          if (
+            extractedExcerpt.trim().length < 140 ||
+            /enable javascript|cloudflare|just a moment|access denied|attention required/i.test(
+              extractedExcerpt.slice(0, 400)
+            )
+          ) {
+            needsEscalation = true;
+          }
+        }
+      }
+
+      if (needsEscalation && !input.fetchFn) {
+        await resolveAndAssertPublicHost(targetUrl, policyOpts.dnsLookupFn);
+        let escalated = false;
+        try {
+          const fcRes = await runFirecrawlKeylessScrape({
+            url: targetUrl,
+            abortSignal: input.abortSignal,
+          });
+          if (fcRes.markdown.trim().length > extractedExcerpt.trim().length) {
+            extractedTitle = fcRes.title || extractedTitle;
+            extractedExcerpt = fcRes.markdown.slice(0, 3200);
+            effectiveStatus = 200;
+            escalated = true;
+            summary = `Ekstraksi URL via fallback Firecrawl Keyless berhasil untuk ${targetUrl}.`;
+          }
+        } catch {
+          // Continue to Tavily Extract fallback
+        }
+
+        if (!escalated && resolveTavilyApiKey()) {
+          try {
+            const tvItems = await runTavilyExtract({
+              urls: [targetUrl],
+              abortSignal: input.abortSignal,
+            });
+            const first = tvItems[0];
+            if (first && first.rawContent.trim().length > extractedExcerpt.trim().length) {
+              extractedExcerpt = first.rawContent.slice(0, 3200);
+              effectiveStatus = 200;
+              escalated = true;
+              summary = `Ekstraksi URL via fallback Tavily Extract berhasil untuk ${targetUrl}.`;
+            }
+          } catch {
+            // Fall back to reporting original fetch outcome
+          }
+        }
+
+        if (!escalated && directError) {
+          throw directError;
+        }
+        if (!escalated && directRes && directRes.status >= 400) {
+          throw new Error(`Host publik merespons HTTP ${directRes.status}.`);
+        }
+      } else if (directError) {
+        throw directError;
+      } else if (directRes && directRes.status >= 400) {
+        throw new Error(`Host publik merespons HTTP ${directRes.status}.`);
+      }
+
+      docs.push(
+        makeDoc({
+          investigationId: input.investigationId,
+          connector,
+          title: extractedTitle,
+          url: targetUrl,
+          publishedAt: extractedPublishedAt,
+          excerpt: extractedExcerpt,
+          httpStatus: effectiveStatus,
+        })
+      );
+      if (!summary) {
+        summary = `Ekstraksi artikel/dokumen publik selesai dari ${targetUrl}.`;
+      }
     } else if (connector.id === 'groq_web_search') {
       const query = String(input.params.query || '').trim();
       const focus = input.params.focus ? String(input.params.focus).trim() : undefined;
@@ -1370,6 +1505,166 @@ export async function executeConnector(
       }
 
       summary = `${result.citations.length} tautan penemuan web Tier 2 ditemukan via Groq browser_search (${result.model}).`;
+    } else if (connector.id === 'tavily_search') {
+      const query = String(input.params.query || '').trim();
+      const topicRaw = String(input.params.topic || 'general');
+      const topic: 'general' | 'news' | 'finance' =
+        topicRaw === 'news' || topicRaw === 'finance' ? topicRaw : 'general';
+      const searchDepth = input.params.searchDepth === 'advanced' ? 'advanced' : 'basic';
+      const maxResults =
+        typeof input.params.maxResults === 'number' ? input.params.maxResults : 7;
+      const timeRangeRaw = typeof input.params.timeRange === 'string' ? input.params.timeRange : undefined;
+      const timeRange =
+        timeRangeRaw === 'day' ||
+        timeRangeRaw === 'week' ||
+        timeRangeRaw === 'month' ||
+        timeRangeRaw === 'year'
+          ? timeRangeRaw
+          : undefined;
+
+      const tvRes = await runTavilySearch({
+        query,
+        topic,
+        searchDepth,
+        maxResults,
+        timeRange,
+        includeAnswer: true,
+        abortSignal: input.abortSignal,
+        fetchFn: input.fetchFn,
+      });
+
+      for (const item of tvRes.results) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: item.title,
+            url: item.url,
+            publishedAt: item.publishedDate,
+            excerpt: `[Tavily Search (${tvRes.mode}, skor ${item.score.toFixed(2)})] ${item.content}`,
+            httpStatus: 200,
+          })
+        );
+      }
+
+      if (tvRes.answer) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: `Sintesis Tavily: ${query.slice(0, 110)}`,
+            url: `https://api.tavily.com/search?q=${encodeURIComponent(query)}`,
+            publishedAt: null,
+            excerpt: `[Ringkasan Jawaban Tavily (${tvRes.mode})] ${tvRes.answer}`,
+            httpStatus: 200,
+          })
+        );
+      }
+
+      summary = `${tvRes.results.length} sumber web ditemukan via Tavily Search (${tvRes.mode}).`;
+    } else if (connector.id === 'firecrawl_keyless') {
+      const targetUrl =
+        typeof input.params.url === 'string' ? input.params.url.trim() : '';
+      const mode =
+        input.params.mode === 'scrape' || (targetUrl && !input.params.query)
+          ? 'scrape'
+          : 'search';
+
+      if (mode === 'scrape') {
+        if (!targetUrl) {
+          throw new Error('Parameter url wajib diisi untuk mode scrape pada firecrawl_keyless.');
+        }
+        await resolveAndAssertPublicHost(targetUrl, policyOpts.dnsLookupFn);
+        const scraped = await runFirecrawlKeylessScrape({
+          url: targetUrl,
+          abortSignal: input.abortSignal,
+          fetchFn: input.fetchFn,
+        });
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: scraped.title,
+            url: scraped.url,
+            publishedAt: null,
+            excerpt:
+              scraped.markdown.slice(0, 3200) ||
+              scraped.description ||
+              `Halaman ${scraped.url} tidak menghasilkan markdown.`,
+            httpStatus: 200,
+          })
+        );
+        summary = `Scrape markdown Firecrawl Keyless selesai untuk ${scraped.url}.`;
+      } else {
+        const query = String(input.params.query || targetUrl || '').trim();
+        const limit = typeof input.params.limit === 'number' ? input.params.limit : 5;
+        const fcRes = await runFirecrawlKeylessSearch({
+          query,
+          limit,
+          abortSignal: input.abortSignal,
+          fetchFn: input.fetchFn,
+        });
+
+        for (const item of fcRes.items) {
+          const snippet = (item.markdown || item.description || '').slice(0, 2200);
+          docs.push(
+            makeDoc({
+              investigationId: input.investigationId,
+              connector,
+              title: item.title,
+              url: item.url,
+              publishedAt: null,
+              excerpt: `[Firecrawl Keyless Search] ${snippet || item.url}`,
+              httpStatus: 200,
+            })
+          );
+        }
+        summary = `${fcRes.items.length} sumber web ditemukan via Firecrawl Keyless.`;
+      }
+    } else if (connector.id === 'gemini_web_search') {
+      const query = String(input.params.query || '').trim();
+      const focus = input.params.focus ? String(input.params.focus).trim() : undefined;
+      const language = input.params.language ? String(input.params.language).trim() : 'id';
+
+      const gmRes = await runGeminiLastResortSearch({
+        query,
+        focus,
+        language,
+        abortSignal: input.abortSignal,
+        generateContentFn: input.geminiGenerateFn,
+      });
+
+      for (const cit of gmRes.citations) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: cit.title || cit.url,
+            url: cit.url,
+            publishedAt: null,
+            excerpt: `[Last-Resort Google Search Grounding via ${gmRes.model}] Domain: ${cit.domain || '-'} | URL: ${cit.url}`,
+            httpStatus: 200,
+            language: language.slice(0, 5),
+          })
+        );
+      }
+
+      if (gmRes.summary) {
+        docs.push(
+          makeDoc({
+            investigationId: input.investigationId,
+            connector,
+            title: `Pencarian Jalan Terakhir (Gemini Search): ${query.slice(0, 100)}`,
+            url: `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+            publishedAt: null,
+            excerpt: `[Sintesis Grounding Gemini (${gmRes.model}) — Pencarian Jalan Terakhir] ${gmRes.summary}`,
+            httpStatus: 200,
+            language: language.slice(0, 5),
+          })
+        );
+      }
+
+      summary = `${gmRes.citations.length} sitasi Google Search ditemukan via Gemini Last-Resort (${gmRes.model}).`;
     }
 
     // Reset circuit breaker on success

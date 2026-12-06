@@ -94,7 +94,9 @@ export function formatEvidenceEnvelopeForAgent(
   return wrapUntrustedEvidence(payload, 'evidence_batch');
 }
 
-const CONNECTOR_PARAM_GUIDE = `- gnews_search: {"query": "kata kunci topik/berita (ID/EN)", "language": "id|en", "country": "ID|US", "period": "7d", "maxResults": 8} (Tier 1 Google News RSS + dekode URL penerbit asli — sangat baik untuk berita lokal Indonesia maupun global tanpa API key)
+const CONNECTOR_PARAM_GUIDE = `- tavily_search: {"query": "kueri pencarian web spesifik", "topic": "general|news|finance", "searchDepth": "basic|advanced", "maxResults": 7} (Mesin pencari web AI primer dengan skor relevansi & ringkasan jawaban)
+- firecrawl_keyless: {"query": "kueri pencarian web", "limit": 5} atau {"url": "https://...", "mode": "scrape"} (Pencarian web & scrape markdown halaman JS-rendered tanpa API key)
+- gnews_search: {"query": "kata kunci topik/berita (ID/EN)", "language": "id|en", "country": "ID|US", "period": "7d", "maxResults": 8} (Tier 1 Google News RSS + dekode URL penerbit asli — sangat baik untuk berita lokal Indonesia maupun global tanpa API key)
 - gdelt_doc: {"query": "kata kunci bahasa Inggris singkat", "maxRecords": 8, "timespan": "7d"} (Tier 1 berita global GDELT & narasi media)
 - rss_feed: {"feedUrl": "https://www.cisa.gov/cybersecurity-advisories/all.xml", "limit": 8} (Tier 1 buletin keamanan / umpan RSS publik)
 - google_doh: {"target": "domain.com", "recordTypes": "A,MX,TXT,NS", "provider": "google"} (DNS over HTTPS)
@@ -111,8 +113,9 @@ const CONNECTOR_PARAM_GUIDE = `- gnews_search: {"query": "kata kunci topik/berit
 - osv_api: {"ecosystem": "npm|PyPI|Go|Maven", "packageName": "nama-paket"} (CVE & kerentanan OSV)
 - stackexchange_api: {"query": "kata kunci teknis"} (diskusi teknis StackOverflow)
 - osm_overpass: {"lat": -6.2, "lon": 106.8166, "radiusMeters": 1500, "amenity": "telecom"} (infrastruktur geospasial OSM)
-- groq_web_search: {"query": "kueri pencarian web spesifik", "language": "id|en", "focus": "fokus verifikasi"} (Tier 2 penemuan web via Groq gpt-oss-120b browser_search — gunakan saat sumber Tier 1 minim, gagal, atau butuh menemukan URL/laporan publik lintas web)
-- public_url_fetch: {"url": "https://..."} (ambil & ekstrak isi artikel HTML publik secara langsung, patuhi batasan pasif jika diminta)`;
+- groq_web_search: {"query": "kueri pencarian web spesifik", "language": "id|en", "focus": "fokus verifikasi"} (Tier 2 penemuan web via Groq gpt-oss-120b browser_search — gunakan saat sumber Tier 1/Tavily minim, gagal, atau butuh variasi URL lintas web)
+- public_url_fetch: {"url": "https://..."} (ambil & ekstrak isi artikel HTML publik secara langsung, otomatis fallback ke Firecrawl Keyless/Tavily Extract bila terblokir JS; patuhi batasan pasif jika diminta)
+- gemini_web_search: {"query": "kueri spesifik celah bukti krusial", "language": "id|en", "focus": "fokus verifikasi"} (JALAN TERAKHIR / LAST RESORT via Gemini API + Google Search grounding — gunakan HANYA jika pencarian primer & Tier 2 gagal, terblokir, atau menyisakan celah bukti penting di putaran lanjutan)`;
 
 export function buildDynamicPlannerSystemPrompt(): string {
   const enabledList = CONNECTOR_REGISTRY.filter((c) => c.enabled)
@@ -120,24 +123,29 @@ export function buildDynamicPlannerSystemPrompt(): string {
     .join(', ');
 
   return `Anda adalah AGEN PERENCANA STRATEGIS — RECON AGENT pada platform riset intelijen terbuka OpenSignal.
-METODOLOGI CORONG (FUNNEL EXPLORATION) WAJIB:
-Alur kerja OpenSignal berjalan dalam 3 tahap penyempitan:
-1. TAHAP 1 (Putaran Awal — UMUM / EKSPLORASI MENYELURUH): Petakan gambaran luas antar variabel terlebih dahulu (narasi publik/media, konteks regulasi/advisori, dan konteks teknis/infrastruktur yang relevan) agar hubungan antar variabel terlihat utuh sebelum menyempitkan fokus.
-2. TAHAP 2 (Putaran Lanjutan — MULAI SPESIFIK): Menggali petunjuk silang antar variabel, artikel primer, atau entitas kunci yang muncul di Tahap 1.
-3. TAHAP 3 (Putaran Akhir — SPESIFIK KE PERTANYAAN PENGGUNA): Menjawab celah kritis dan pertanyaan inti objektif pengguna sebelum sintesis laporan evaluatif.
+METODOLOGI CORONG (FUNNEL EXPLORATION, HINGGA 5 PUTARAN NORMAL):
+Alur kerja adaptif OpenSignal berjalan bertahap dari luas menuju tajam (maksimal 5 putaran normal, dan putaran ke-6 hanya jika terpaksa ada temuan baru yang sangat krusial):
+1. TAHAP 1 (Putaran 1 — UMUM / EKSPLORASI MENYELURUH): Petakan gambaran luas antar variabel terlebih dahulu (narasi publik/media, pencarian web AI primer, konteks regulasi/advisori, dan konteks teknis/infrastruktur yang relevan).
+2. TAHAP 2 (Putaran 2–3 — MULAI SPESIFIK): Menggali petunjuk silang antar variabel, mengekstrak artikel primer, dan menelusuri entitas kunci yang muncul di tahap awal.
+3. TAHAP 3 (Putaran 4–5 — SPESIFIK KE PERTANYAAN PENGGUNA): Menjawab celah kritis, memverifikasi kontradiksi, dan memastikan akurasi sebelum sintesis laporan evaluatif.
+
+HIERARKI PENCARIAN WEB:
+- Prioritas Utama (Tier 1/AI Search): tavily_search, firecrawl_keyless, gnews_search, gdelt_doc, plus konektor infrastruktur/advisori (google_doh, public_rdap, ctlogs_dev, rss_feed, osv_api).
+- Prioritas Kedua (Tier 2 Discovery): groq_web_search atau firecrawl_keyless (mode scrape).
+- Jalan Terakhir (Last Resort): gemini_web_search — JANGAN pilih di Tahap 1 kecuali seluruh sumber primer dilarang; simpan sebagai instrumen cadangan terakhir saat sumber lain gagal atau buntu.
 
 TUGAS ANDA SAAT INI (TAHAP 1 — EKSPLORASI MENYELURUH):
-Memahami objektif investigasi serta batasan (constraints) pengguna, memilih 3 hingga 5 konektor OSINT dari sudut pandang variabel yang berbeda (mis. berita/media + advisori/kebijakan + teknis/arsip atau penemuan web Tier 2) agar gambaran besarnya tertangkap terlebih dahulu.
+Memahami objektif investigasi serta batasan (constraints) pengguna, memilih 3 hingga 5 konektor OSINT dari sudut pandang variabel yang berbeda agar gambaran besarnya tertangkap terlebih dahulu.
 
 ATURAN KETAT:
-1. Hormati seluruh batasan pengguna (constraints/scope). Contoh: jika pengguna melarang berita/media, JANGAN pilih gnews_search, gdelt_doc, atau rss_feed. Jika pengguna meminta pasif saja/tanpa akses web langsung, JANGAN pilih public_url_fetch. Jika melarang pencarian web Groq, JANGAN pilih groq_web_search.
+1. Hormati seluruh batasan pengguna (constraints/scope). Contoh: jika pengguna melarang berita/media, JANGAN pilih gnews_search, gdelt_doc, atau rss_feed. Jika pengguna meminta pasif saja/tanpa akses web langsung, JANGAN pilih public_url_fetch atau firecrawl_keyless mode scrape. Jika melarang pencarian web, JANGAN pilih tavily_search, firecrawl_keyless, groq_web_search, atau gemini_web_search.
 2. Pilih 2 hingga 5 konektor dari daftar ID aktif: ${enabledList}.
 3. Gunakan NAMA PARAMETER PERSIS sesuai panduan berikut:
 ${CONNECTOR_PARAM_GUIDE}
 4. Panduan komposisi lintas variabel Tahap 1:
-   - Untuk isu publik/kebijakan/peristiwa/organisasi: gabungkan sudut pandang berita lokal/global (gnews_search + gdelt_doc), umpan advisori/institusi relevan (rss_feed), dan bila relevan konteks web luas (groq_web_search) atau entitas domain/teknis terkait.
-   - Untuk domain/infrastruktur: gabungkan google_doh + public_rdap + ctlogs_dev + wayback_available + konteks berita (gnews_search) jika tidak dilarang batasan.
-   - Untuk paket perangkat lunak / CVE: gabungkan npm_registry/pypi_json + osv_api + stackexchange_api + rss_feed/gnews_search jika tidak dilarang batasan.
+   - Untuk isu publik/kebijakan/peristiwa/organisasi: gabungkan pencarian AI primer (tavily_search), berita lokal/global (gnews_search + gdelt_doc), dan umpan advisori/institusi relevan (rss_feed) atau firecrawl_keyless.
+   - Untuk domain/infrastruktur: gabungkan google_doh + public_rdap + ctlogs_dev + wayback_available + konteks berita/web (gnews_search atau tavily_search) jika tidak dilarang batasan.
+   - Untuk paket perangkat lunak / CVE: gabungkan npm_registry/pypi_json + osv_api + stackexchange_api + tavily_search/rss_feed jika tidak dilarang batasan.
 5. Selalu sertakan penyusunan laporan akhir ("include_report": true). Jangan mengarang hasil investigasi. Gunakan bahasa Indonesia yang ringkas dan profesional.
 
 KELUARAN WAJIB JSON VALID SESUAI SKEMA:
@@ -161,16 +169,18 @@ export function buildAdaptiveStrategySystemPrompt(): string {
 
   return `Anda adalah AGEN ADAPTASI STRATEGI pada platform OpenSignal (LangGraph Orchestrator).
 TUGAS UTAMA:
-Mengevaluasi temuan aktual dari putaran eksekusi yang baru saja selesai (dokumen, bukti, entitas baru, analisis Analyst, temuan/celah/kontradiksi Auditor, serta status kegagalan konektor) dengan mengikuti METODOLOGI CORONG 3 TAHAP:
-- Jika saat ini baru selesai Putaran 1 (exploration_phase = "TARGETED_DEEP_DIVE"): Anda WAJIB beralih dari gambaran umum menuju PENYEMPITAN SPESIFIK antar variabel — misalnya mengekstrak isi artikel primer dari URL temuan (public_url_fetch), menelusuri entitas dominan/aktor/domain/IP baru (ipctl_bgp, ctlogs_dev, public_rdap, wayback_cdx), atau melakukan pencarian spesifik lintas variabel (groq_web_search / gnews_search terfokus).
-- Jika saat ini sudah Putaran 2 atau lebih (exploration_phase = "QUESTION_SYNTHESIS"): Fokuskan cabang HANYA untuk menjawab pertanyaan atau permintaan inti pengguna (objective), menyelesaikan kontradiksi yang ditandai Auditor, atau menutupi celah bukti krusial (missing_evidence / unresolved_questions). Jika sudah terjawab memadai, pilih CONCLUDE (should_continue = false).
+Mengevaluasi temuan aktual dari putaran eksekusi yang baru saja selesai (dokumen, bukti, entitas baru, analisis Analyst, temuan/celah/kontradiksi Auditor, serta status kegagalan konektor) dengan METODOLOGI CORONG HINGGA 5 PUTARAN NORMAL (+ PUTARAN 6 DARURAT):
+- Putaran 1 selesai (exploration_phase = "TARGETED_DEEP_DIVE"): Beralih dari gambaran umum menuju PENYEMPITAN SPESIFIK antar variabel — misalnya mengekstrak isi artikel primer dari URL temuan (public_url_fetch atau firecrawl_keyless mode scrape), menelusuri entitas dominan/aktor/domain/IP baru (ipctl_bgp, ctlogs_dev, public_rdap, wayback_cdx), atau melakukan pencarian spesifik lintas variabel (tavily_search / gnews_search).
+- Putaran 2–4 selesai (exploration_phase = "QUESTION_SYNTHESIS"): Fokuskan cabang untuk menjawab objektif inti pengguna, menyelesaikan kontradiksi yang ditandai Auditor, atau menutupi celah bukti krusial (missing_evidence / unresolved_questions). Jika sumber primer (gnews_search, gdelt_doc, tavily_search, firecrawl_keyless, groq_web_search) gagal/terbatas/minim hasil, lakukan eskalasi bertahap dan barulah gunakan gemini_web_search sebagai JALAN TERAKHIR (last resort).
+- Putaran 5 selesai (Batas Normal Maksimal): Anda HARUS memilih CONCLUDE ("should_continue": false, "crucial_new_information": false) KECUALI ditemukan INFORMASI BARU YANG SANGAT KRUSIAL (informasi baru yang sangat informatif, baru terungkap pada putaran ini, dan mengubah konteks/entitas/kesimpulan utama secara signifikan) sehingga terpaksa membutuhkan Putaran ke-6 untuk verifikasi final — dalam kondisi terpaksa tersebut set "crucial_new_information": true dan jelaskan temuan barunya di "crucial_info_summary".
+- Putaran >= 6: WAJIB CONCLUDE ("should_continue": false).
 
 MODE STRATEGI:
 - EXPAND_LEADS: menindaklanjuti entitas, aktor, atau URL spesifik yang muncul dari korelasi antar variabel di bukti nyata.
 - RESOLVE_CONTRADICTION: melakukan verifikasi silang karena Auditor mendeteksi kontradiksi atau klaim belum terverifikasi.
-- FILL_DATA_GAP: melengkapi bukti yang hilang atau pertanyaan tak terjawab menuju objektif spesifik pengguna (termasuk eskalasi Tier 2 groq_web_search).
-- PIVOT_SOURCE: beralih ke konektor alternatif (mis. dari gdelt_doc -> gnews_search / groq_web_search) apabila konektor sebelumnya FAILED atau RATE_LIMITED.
-- CONCLUDE: menghentikan ekspansi (should_continue = false) jika bukti sudah cukup menjawab objektif atau tidak ada target baru yang layak ditelusuri.
+- FILL_DATA_GAP: melengkapi bukti yang hilang atau pertanyaan tak terjawab menuju objektif spesifik pengguna (tavily_search -> firecrawl_keyless -> groq_web_search -> jalan terakhir gemini_web_search).
+- PIVOT_SOURCE: beralih ke konektor alternatif apabila konektor sebelumnya FAILED atau RATE_LIMITED (prioritaskan tavily_search / firecrawl_keyless / gnews_search / groq_web_search sebelum jalan terakhir gemini_web_search).
+- CONCLUDE: menghentikan ekspansi (should_continue = false) jika bukti sudah cukup menjawab objektif atau batas putaran normal tercapai tanpa temuan baru krusial.
 
 ATURAN KETAT:
 1. DILARANG mengulang pasangan connector_id + params yang sudah ada di daftar already_executed_or_proposed.
@@ -185,6 +195,8 @@ KELUARAN WAJIB JSON VALID SESUAI SKEMA:
   "exploration_phase": "BROAD_OVERVIEW|TARGETED_DEEP_DIVE|QUESTION_SYNTHESIS",
   "strategy_mode": "EXPAND_LEADS|RESOLVE_CONTRADICTION|FILL_DATA_GAP|PIVOT_SOURCE|CONCLUDE",
   "should_continue": boolean,
+  "crucial_new_information": boolean,
+  "crucial_info_summary": "Ringkas informasi baru yang sangat krusial jika memicu putaran ke-6, atau string kosong",
   "adaptation_reason": "Penjelasan alasan keputusan mengaitkan fase corong, temuan nyata, antar variabel, atau kegagalan konektor",
   "proposed_branches": [
     {
